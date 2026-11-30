@@ -9,7 +9,7 @@ description: Working in the RSInfer repository - where each component, unit, tes
 
 ## 目录地图
 
-需要把真实算子交给 AKA 研究或接回已验收候选时，见[用 AKA 优化服务路径](../optimize-kernels-with-aka/SKILL.md)。
+需要把真实算子交给 AKA 研究或接回已验收候选时，见[用 AKA 优化服务路径](../optimize-kernels-with-aka/SKILL.md)；在 AMD GPU（ROCm）上用 GEAK 做同样的事，见[用 GEAK 优化服务路径](../optimize-kernels-with-geak/SKILL.md)。
 
 ### 顶层
 

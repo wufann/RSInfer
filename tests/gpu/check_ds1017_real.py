@@ -22,7 +22,11 @@ reference implementation's once that one known difference is taken out). With ``
 of every decode step must be the same bits as its. Another backend computes the same function with
 other kernels: reported are how far its logits are from the reference implementation's while both
 have produced the same tokens (after the first different token they answer different questions),
-and how long a decode step takes."""
+and how long a decode step takes.
+
+``--no-official``: no reference implementation (its TileLang kernels are built for CUDA, so on ROCm it
+does not run): the first of ``--backends`` is the one the others are measured against, as with
+``--compare``."""
 
 from __future__ import annotations
 
@@ -201,6 +205,8 @@ def main() -> int:
     parser.add_argument("--profile", action="store_true", help="time every kernel call of the eager engines' last steps")
     parser.add_argument("--rows", type=int, default=1, help="requests that run together, each with the prompt (the "
                         "first one's logits are compared: a backend that is not batch invariant then differs)")
+    parser.add_argument("--no-official", action="store_true",
+                        help="skip the checkpoint's reference implementation; the first backend is the baseline")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
     if args.random:
@@ -217,17 +223,21 @@ def main() -> int:
     report: dict[str, Any] = {"model": str(model), "layers": layers, "prompt_tokens": len(prompt), "steps": args.steps,
                               "device": torch.cuda.get_device_name(0), "torch": torch.__version__}
 
-    started = time.time()
-    reference = reference_model(model, args.context, cfg=cfg)
-    report["reference_load_s"] = round(time.time() - started, 1)
-    started = time.time()
-    want_tokens, want_logits = reference_greedy(reference, prompt, args.steps)
-    report["reference_run_s"] = round(time.time() - started, 1)
-    del reference
-    free_gpu()
+    want_tokens: list[int] | None = None
+    want_logits: list[torch.Tensor] = []
+    scale = 0.0
+    if not args.no_official:
+        started = time.time()
+        reference = reference_model(model, args.context, cfg=cfg)
+        report["reference_load_s"] = round(time.time() - started, 1)
+        started = time.time()
+        want_tokens, want_logits = reference_greedy(reference, prompt, args.steps)
+        report["reference_run_s"] = round(time.time() - started, 1)
+        del reference
+        free_gpu()
+        scale = float(want_logits[0].abs().max())
 
     ok = True
-    scale = float(want_logits[0].abs().max())
     report["logit_scale"], report["reference_tokens"], report["engines"] = scale, want_tokens, {}
     runs: dict[str, tuple[list[int], list[torch.Tensor]]] = {}
     heads: dict[str, list[torch.Tensor]] = {}
@@ -296,7 +306,11 @@ def main() -> int:
         finally:
             w.close()
             free_gpu()
-        same, worst, diffs = agreement(tokens, logits, want_tokens, want_logits)
+        if want_tokens is None:  # --no-official: the first backend is the baseline
+            want_tokens, want_logits = tokens, [x.cpu() for x in logits]
+            scale = float(want_logits[0].abs().max())
+            report["logit_scale"], report["reference_tokens"], report["baseline"] = scale, want_tokens, name
+        same, worst, diffs = agreement(tokens, [x.cpu() for x in logits], want_tokens, want_logits)
         entry |= {"tokens_equal_before_the_first_different": same, "steps_bitwise_equal": sum(x == 0.0 for x in diffs),
                   "max_logit_difference_while_tokens_agree": worst,
                   "logit_differences": [round(x, 4) for x in diffs], "tokens": tokens}

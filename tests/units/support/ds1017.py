@@ -15,6 +15,7 @@ from models.ds1017_config import DSConfig, engram_layout
 from tests.units.support.worker import Driver, Worker
 
 DS_UNITS = ("core.kernels", "kernels.reference", "kernels.ds1017", "kernels.tilelang", "kernels.deepinfer",
+            "kernels.aiter",
             "core.state.weights",
             "core.state.holder", "state.kv_paged", "state.swa_slots", "worker.batch", "worker.comm", "policies.eplb",
             "state.expert_placement", "layers.embedding",

@@ -1,8 +1,9 @@
 """``kernels.tilelang``: the TileLang kernels of the reference implementation shipped with the DS 1017
 checkpoint (``kernel``), as solutions of the DS definitions (``kernels.ds1017``): the backend
-``tilelang``. They need a CUDA device and the ``tilelang`` package; without either the unit registers
-nothing. They are not capturable: their launches go through TVM's runtime, not the stream a graph
-records."""
+``tilelang``. They need an NVIDIA device and the ``tilelang`` package; without either the unit registers
+nothing. On ROCm torch's ``cuda`` devices are AMD GPUs, where the first of these kernels had not
+finished building after ten minutes (MI355X, 2026-11-25): the backend there is ``kernels.aiter``.
+They are not capturable: their launches go through TVM's runtime, not the stream a graph records."""
 
 from __future__ import annotations
 
@@ -33,6 +34,10 @@ class Unit:
     def __init__(self, ctx: Any, config: Any) -> None:
         devices = ctx.platform.devices()
         if not devices or "cuda" not in devices[0].capabilities or importlib.util.find_spec("tilelang") is None:
+            return
+        import torch
+
+        if torch.version.hip:
             return
         from kernels.tilelang import ops
 
