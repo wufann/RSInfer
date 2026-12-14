@@ -108,6 +108,7 @@ Installing a new kernel, policy, or feature package into an active `--mode copy`
   ```
 - **Target Profile inheritance & dynamic runtime probing:**
   - The initial `pkg init` / `pkg install` probes the host (or uses explicit `--device` / `--arch` / `--cuda` / `--with-runtime` / `--no-probe-runtimes`) and records `TargetProfile` in `rsinfer.lock.toml`.
+  - Devices are `cpu`, `cuda` (NVIDIA, arch `sm*`) and `rocm` (AMD, arch `gfx*`, e.g. `gfx950` on MI355X; no CUDA version). A ROCm build of torch is probed as `rocm` (it reports `torch.version.hip`); packages that run there list `rocm` in `[compat] devices`. `serve --device cuda` stays the torch device on both vendors.
   - Subsequent workspace operations inherit locked profile fields by default (e.g. passing `--arch sm90` retains the locked `cuda` and `runtimes`); pass `--reprobe` to re-detect the current host.
   - Package-declared `[compat].python_packages` are probed dynamically against the active interpreter when targeting the local host.
 

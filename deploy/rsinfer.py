@@ -45,7 +45,7 @@ sys.path[:0] = [str(REPO), str(REPO / "engine")]
 
 from deploy.models.hf import cut, read_config  # noqa: E402
 from deploy.pkg.cli import register_pkg_subparser  # noqa: E402
-from deploy.pkg.env import probe_environment  # noqa: E402
+from deploy.pkg.env import package_device, probe_environment  # noqa: E402
 from deploy.pkg.manifest import discover_packages  # noqa: E402
 from deploy.pkg.recipes import RecipeEntry, discover_recipes, recipe_for_config  # noqa: E402
 from deploy.pkg.resolver import resolve_packages  # noqa: E402
@@ -149,7 +149,7 @@ def _ensure_source_workspace(
 
     reg = discover_packages(default_registry_roots(REPO))
     profile = probe_environment(
-        device=device,
+        device=package_device(device),  # torch's ``cuda`` is a ``rocm`` package device on an AMD GPU
         extra_runtimes_to_probe=sorted({rt for p in reg.values() for rt in p.compat.python_packages}),
     )
     res = resolve_packages(requested_packages, reg, profile, include_recommends=True)

@@ -74,11 +74,13 @@ worker 里的通用运行骨架单元（位于核心仓库 `engine/`，`stage2-c
 #### 模块化包提供的可插拔单元（安装进 `<workspace>/engine/`）
 
 > 具体模型、硬件算子库、层、调度策略、模型状态池与可选特性均不在核心仓库 `engine/` 中，而是作为独立包托管于外部包仓库（官方公开仓库：[open-agent-infra/rsinfer-packages](https://github.com/open-agent-infra/rsinfer-packages)）。通过 `./deploy/bin/rsinfer pkg install <pkg> -w ./ws` 装配到 `<ws>/engine/`（加 `--mode copy` 可原地热改），并通过 `pkg export` / `pkg publish` 发布。完整用法见 [`.claude/skills/rsinfer-packages/SKILL.md`](../rsinfer-packages/SKILL.md)。
+>
+> 包的目标设备（`[compat] devices`）有三种：`cpu`、`cuda`（NVIDIA，arch 为 `sm*`）和 `rocm`（AMD，arch 为 `gfx*`，如 MI355X 的 `gfx950`）。PyTorch 把 AMD GPU 也叫 `cuda`，`serve --device cuda` 照旧；包管理器按 `torch.version.hip` 把它当作 `rocm`（`deploy/pkg/env.py`）。在 AMD GPU 上把算子交给 GEAK 做 agent 调优，见 [用 GEAK 优化服务路径](../optimize-kernels-with-geak/SKILL.md)。
 
 | 类别 | 官方包名 | 装入 `<ws>/engine/` 的主要单元与职责 |
 |---|---|---|
 | 模型（`model`） | `qwen38`、`ds1017` | `models.qwen38`（`model@1`，Qwen3.8 GDN+GQA 混合架构）、`models.ds1017` + `layers.ds1017`（DeepSeek-V4.1 压缩 KV + SWA + Engram + FP8/FP4 MoE）；各模型包自带 `recipe.py` 与独立验证测试 |
-| 算子库（`kernel`） | `kernels-reference`、`kernels-torch-graph`、`kernels-triton`、`kernels-flashinfer`、`kernels-cuda`、`kernels-ds1017`、`kernels-tilelang`、`kernels-deepinfer` | 分别提供 `kernels.reference` / `kernels.torch_graph` / `kernels.triton` / `kernels.flashinfer` / `kernels.cuda`（含 `[unit] build` 异步编译）/ `kernels.ds1017`（含 `ds1017_formats.py`、`ds1017_compose.py`、`ds1017_ep.py`）/ `kernels.tilelang` / `kernels.deepinfer`（含 SM100 `mega.py` 融合算子与 `tilelang_ops/`） |
+| 算子库（`kernel`） | `kernels-reference`、`kernels-torch-graph`、`kernels-triton`、`kernels-flashinfer`、`kernels-cuda`、`kernels-ds1017`、`kernels-tilelang`、`kernels-deepinfer`、`kernels-aiter` | 分别提供 `kernels.reference` / `kernels.torch_graph` / `kernels.triton` / `kernels.flashinfer` / `kernels.cuda`（含 `[unit] build` 异步编译）/ `kernels.ds1017`（含 `ds1017_formats.py`、`ds1017_compose.py`、`ds1017_ep.py`）/ `kernels.tilelang` / `kernels.deepinfer`（含 SM100 `mega.py` 融合算子与 `tilelang_ops/`）/ `kernels.aiter`（AMD MI355X：aiter + MoRI + Triton，DS 1017 的后端 `aiter`；`wufann/rsinfer-packages` 的 `rocm-gfx950` 分支） |
 | 层（`layer`） | `layers-common`、`layers-std` | `layers.embedding`、`layers.sampler`；`layers.linear`、`layers.norm`、`layers.rope`、`layers.activation`、`layers.attn`、`layers.gdn` |
 | 状态（`state`） | `state-kv-paged`、`state-gdn-slots`、`state-swa-slots`、`state-expert-placement` | `state.kv_paged`、`state.gdn_slots`、`state.swa_slots`、`state.expert_placement`（EPLB 专家槽位与搬运机制） |
 | 策略（`policy`） | `policy-fcfs`、`policy-prefill-first`、`policy-eplb` | `policies.fcfs`（`policy.order@1`）、`policies.prefill_first`（`policy.compose@1`）、`policies.eplb`（`policy.rebalance@1`） |

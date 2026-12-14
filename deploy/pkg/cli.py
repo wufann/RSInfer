@@ -15,6 +15,7 @@ from typing import Any
 from . import LOCKFILE_NAME, PACKAGE_FILE
 from .adapt import cli_prefix, create_adapt_scaffold, profile_cli_flags
 from .env import (
+    GPU_DEVICES,
     KNOWN_RUNTIMES,
     TargetProfile,
     augment_profile_runtimes,
@@ -81,9 +82,10 @@ class _CandidateVerifyFailed(Exception):
 
 
 def _add_profile_flags(parser: argparse.ArgumentParser, *, allow_reprobe: bool = False) -> None:
-    parser.add_argument("--device", choices=("cpu", "cuda"), default=None, help="Target device override (default: probe or inherit)")
-    parser.add_argument("--arch", default=None, help="Target GPU SM arch override, e.g. sm90, sm100, sm103")
-    parser.add_argument("--cuda", default=None, help="Target CUDA version override, e.g. 12.8, 13.2")
+    parser.add_argument("--device", choices=("cpu", "cuda", "rocm"), default=None,
+                        help="Target device override: cuda (NVIDIA), rocm (AMD) (default: probe or inherit)")
+    parser.add_argument("--arch", default=None, help="Target GPU arch override, e.g. sm90, sm100, sm103 (cuda) or gfx942, gfx950 (rocm)")
+    parser.add_argument("--cuda", default=None, help="Target CUDA version override, e.g. 12.8, 13.2 (none on rocm)")
     parser.add_argument("--with-runtime", action="append", default=[],
                         help="Pretend runtime package is available (e.g. triton, flashinfer, tilelang)")
     parser.add_argument("--without-runtime", action="append", default=[],
@@ -812,10 +814,13 @@ def _near_match_hint(
     adapt_cmd: str,
 ) -> str:
     """Return an actionable hint for an incompatible package (avoiding nonsensical CUDA->CPU port hints)."""
-    if profile.device == "cpu" and "cpu" not in pkg.compat.devices and "cuda" in pkg.compat.devices:
+    gpus = [d for d in pkg.compat.devices if d in GPU_DEVICES]
+    if gpus and profile.device not in pkg.compat.devices and (profile.device == "cpu" or profile.device in GPU_DEVICES):
+        # No port across devices: a CPU target, or the other vendor's GPU, wants another package.
+        flags = " or ".join(f"`--device {d} --arch <{'sm' if d == 'cuda' else 'gfx'}>`" for d in gpus)
         return (
-            f"'{pkg.name}' requires a CUDA GPU (devices={list(pkg.compat.devices)}); "
-            "use `--device cuda --arch <sm>` on a GPU host, or install a CPU-compatible reference kernel package"
+            f"'{pkg.name}' requires a {'/'.join(d.upper() for d in gpus)} GPU (devices={list(pkg.compat.devices)}); "
+            f"use {flags} on such a host, or install a kernel package for {profile.device!r}"
         )
     return f"port nearest package with: {adapt_cmd}"
 
