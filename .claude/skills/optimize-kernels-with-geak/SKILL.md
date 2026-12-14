@@ -60,5 +60,5 @@ nohup setsid node interface/runtime/engine/run_workflow.mjs kernel_workflow/kern
 - 把赢家的实现搬回原文件。算子在包里：用 `pkg install ... --mode copy` 装出的工作区里改 `<ws>/engine/kernels/aiter/ops.py` 等，保持签名和调用方不变；对搬回的代码重跑题目的 `correctness`（直接 import 工作区里的函数）。
 - 热改到跑着的引擎（`control apply --source <ws>`），确认目标调用确实走到新实现（探针或 profile 里的 kernel 名），文本检查，graph 自检通过。
 - 三层结果都要：题目 harness 里的独立 kernel、引擎 profile 里这个 kernel 每步的 GPU 时间、服务的 TPOT / 吞吐（如 `sglang.benchmark.serving`，对引擎的 OpenAI 接口）。端到端收益比预期小时先核对调用次数和形状分布，再看是不是 launch 之间的空隙而不是 kernel 本身。
-- 采用后用 `pkg export kernels-aiter -w <ws> -o <dir> --version <新版本>` 导出，在包仓库里提交（已发布的版本不可变，要升版本号）。
+- 采用后用 `pkg export kernels-aiter -w <ws> -o <dir> --version <新版本>`（FlyDSL 后端是 `kernels-flydsl`，共用的 Triton/Gluon kernel 在 `kernels-rocm`）导出，在包仓库里提交（已发布的版本不可变，要升版本号）。
 - 在 `doc/rsi/` 的记录里写下：题目、GEAK 版本和运行目录、预算、各轮方向、采用的补丁、三层数字。没被采用的结论也写，下一轮题目可以引用（GEAK 自己也会把经验写进它的知识库）。

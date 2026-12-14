@@ -20,6 +20,7 @@ KNOWN_RUNTIMES = (
     "mooncake",
     "aiter",
     "mori",
+    "flydsl",
 )
 """Baseline accelerator runtimes probed even before a package catalog is loaded; additional
 package-declared ``compat.python_packages`` are probed dynamically via ``probe_runtime_packages``
