@@ -44,6 +44,8 @@ DS 1017 相关的包文件和旧基点 `bd26c7e` 逐字节相同，所以旧的�
   - `cpu` 两个都不装。
 - `pkg install ds1017 --device rocm --arch gfx950` 后 `pkg verify --pyright --pytest`：Gate 0–3 全过（11 个包的测试）。
 - 包仓库自己的 CI 脚本（`.github/scripts/verify_packages.py`），对照线上已发布的索引和 `origin/main`，配本分支的 RSInfer：24 个包、全部集成组合通过；版本不可变检查、安全审计也通过，aiter 文件没有审计提示。
+- 同一个 CI 脚本配上游 `master`（还不认识 `rocm`）也是 24 / 24 通过：包分支单独提给包仓库，它的 CI 能过；但要在 MI355X 上真正装上 `kernels-aiter`，主仓库需要本分支的 `rocm` 设备。
+- 本地跑这个脚本时，RSInfer 的目录要和 `rsinfer-packages` 并列（CI 就是这样 checkout 的）。放在别处（例如 `/tmp`）时 Gate 3 会报 `No module named 'policies.fcfs.unit'` 一类的错：包仓库的 `packages/` 目录里也有 `kernels/`、`policies/`，被当成了同名的命名空间包。
 - 主仓库：`tests/units/pkg` 33 个测试通过（新增 6 个），改动文件 pyright 0 错误。
 
 ## 5. 还没验证的（等 MI355X）
