@@ -51,7 +51,8 @@
 | 128K 的 prompt 在 prefill 里 OOM（想要 6 GiB），之后引擎停止服务 | `kernels-rocm` 的 prefill indexer：一块 8192 个 query 对一行全部 latent 的分数 `[8192, 32K]` fp32 一次排序，加上排序的拷贝。状态池占了 87.6 GiB 后剩的不够 | `kernels-rocm` 0.1.1：query 分块，每块至多 2^26 个分数；块大小取平均（少于 64 个 query 时打分走另一个 kernel）。三种模式、1 到 12 块，结果和一次做完逐位相同 |
 | worker 的失败只有一行消息，看不出在哪 | | `core.worker` 把失败步的 traceback 写进 worker 日志 |
 | AIPerf 读不到 trace：HF API 对匿名请求回 429 | `datasets.load_dataset` 要先问 hub 的 API；`HF_HUB_OFFLINE=1` 时它又不认 hub 缓存里的快照 | `agentx_point.sh` 把两个语料的快照软链到工作目录下的 `semianalysisai/<名字>`，`datasets` 先找本地目录，再设 `HF_HUB_OFFLINE=1` |
-| SGLang 起不来 | SGLang 1.0 去掉了 `--monokernel-backend amd`，换成 `--enable-amd-monokernel`（recipe 是给 v0.5.22 写的） | 脚本里换掉 |
+| SGLang 起不来 | SGLang 1.0 去掉了 `--monokernel-backend amd`（换成 `--enable-amd-monokernel`）和环境变量 `SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE*`（换成 `--engram-config '{"placement": "cpu"}'`）；recipe 是给 v0.5.22 写的 | 脚本里换掉 |
+| c32 有一个请求 `Connection reset by peer` | uvicorn 5 s 关空闲连接，AIPerf 复用连接 | `frontend.keep_alive_s` 900 |
 
 ## 3. 正确性（T2.1、T2.2）
 
@@ -74,15 +75,24 @@ RSInfer：flydsl 后端，GPU 0–3，DP4+EP4，radix 开，`--max-context 26214
 
 | 引擎 | 并发 | 成功 / 总数 | output tok/s/GPU | P90 E2E 归一化交互性 | P50 TTFT（s） | GPU 命中率（服务端 / 理论） |
 |---|---|---|---|---|---|---|
-| RSInfer | 4 | 182 / 189（7 个是 warmup） | 23.3 | 19.9 | 1.31 | 约 0.90 / 0.936 |
+| RSInfer | 4 | 182 / 189 | 23.3 | 20.1 | 1.26 | 0.928 / 0.936 |
+| RSInfer | 8 | 253 / 268 | 33.5 | 17.4 | 1.53 | 0.963 / 0.965 |
+| RSInfer | 16 | 397 / 429 | 60.9 | 14.1 | 2.84 | 0.948 / 0.949 |
+| RSInfer | 32 | 869 / 933 | 113.4 | 10.0 | 3.51 | 0.950 / 0.954 |
 
-- 失败 0，`osl_mismatch_count` 0：每个请求的输出长度都等于 trace 要求的（AIPerf 按场景要求发 `ignore_eos`）。
-- KV 页的用量不到 1%，SWA 槽也远没用满：c4 时状态池不是约束。
+总数里不成功的都是 warmup 丢掉的，只有 c32 有 1 个错误：`ClientOSError(104, 'Connection reset by peer')`，发出 26 ms 就断了。uvicorn 默认 5 s 关掉空闲连接，AIPerf 复用连接池里的连接，正好撞上。加了 `frontend.keep_alive_s`（默认 900 s，和 SGLang 的 AgentX recipe 一样）。c4 跑了两次，23.28 和 23.29 tok/s/GPU。
+
+- `osl_mismatch_count` 0：每个请求的输出长度都等于 trace 要求的（AIPerf 按场景要求发 `ignore_eos`）。
+- 服务端的设备命中率和 AIPerf 算的理论命中率只差 0.2–0.8 个百分点：DP4 的按前缀选域加上 L1 前缀缓存，基本拿到了全部可能的命中。
+- 状态池远不是约束：c32 时 `token_usage` 最大 1.8%（KV 页和 SWA 槽里被请求占着的最多的那种）。是否要 HiCache（P5）：L1 被淘汰的部分几乎没有，按计划的判据 P5 可以降级。
+- 4 张卡上 c32 的 output 吞吐 113 tok/s/GPU，P90 交互性 10 tok/s；SGLang 的对照还在跑（见 §5）。
 
 ## 5. 还没做的
+
+- SGLang 对照（recipe 的 TP2，不开 DSpark，c4–c32）；分词缓存、`policy-lpm`、token budget 16384 的 A/B；T2.1 的切块对照（`t21.sh`：token budget 2048，prompt 长度取 2048 的倍数加 16–100，冷 prefill 和命中前缀的切法相同）。这些已经排在 b08 上。
 
 - T2.1 的切块对照；T2.2 的 512K、1M（要 `--max-context 1048576`，graph 和持久 batch 的代价没量）。
 - T2.3、T2.4：`max_context_len` 对 decode TPOT 的影响，槽池压力的 PROBE。
 - P4：tool call 的输出解析、和 SGLang 的 token 级对照、GSM8K。
-- `policy-lpm` 和分词缓存在 AgentX 上的 A/B。
+
 - P5–P7。
