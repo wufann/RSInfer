@@ -495,3 +495,26 @@ def test_running_and_waiting_requests_come_from_the_scheduler_while_requests_are
     finally:
         front.close()
         scheduler.close()
+
+
+def test_tool_messages_tools_and_template_arguments_reach_the_chat_template(serving: tuple[str, ScriptScheduler]) -> None:
+    url, scheduler = serving
+    call = {"id": "c1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}
+    tools = [{"type": "function", "function": {"name": "ls"}}, {"type": "function", "function": {"name": "cat"}}]
+    messages = [{"role": "user", "content": "list"},
+                {"role": "assistant", "content": None, "tool_calls": [call], "reasoning_content": "use ls"},
+                {"role": "tool", "content": "a.txt", "tool_call_id": "c1"}]
+
+    def prompt(**body: Any) -> str:
+        response = httpx.post(f"{url}/v1/chat/completions", json={"model": "toy", "messages": messages, **body},
+                              timeout=10)
+        assert response.status_code == 200, response.text
+        return bytes(int(t) for t in scheduler.new.get(timeout=2).prompt.values()).decode()
+
+    rendered = prompt(tools=tools, chat_template_kwargs={"thinking_mode": "chat"})
+    assert rendered.startswith(f"tools: {json.dumps(tools, sort_keys=True)}\nkwargs: {{\"thinking_mode\": \"chat\"}}\n")
+    assert f"assistant:  {json.dumps({'reasoning_content': 'use ls', 'tool_calls': [call]}, sort_keys=True)}\n" in rendered
+    assert 'tool: a.txt {"tool_call_id": "c1"}\n' in rendered
+    assert prompt(tools=tools, tool_choice="none").startswith("user: list\n")
+    named = prompt(tools=tools, tool_choice={"type": "function", "function": {"name": "cat"}})
+    assert named.startswith(f"tools: {json.dumps(tools[1:], sort_keys=True)}\n")

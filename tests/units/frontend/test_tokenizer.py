@@ -61,3 +61,21 @@ def test_a_template_file_its_arguments_and_a_bos_the_tokenizer_does_not_add(tmp_
     chat = tok.chat([Message("user", "w5")])
     assert chat == [bos, *plain.encode("w5 w1")]  # the template's BOS, not a second one
     assert HFTokenizer(str(directory), add_bos=True).chat([Message("user", "w5")]) == [bos, *plain.encode("w5 w2")]
+
+
+def test_a_request_s_tools_messages_and_arguments_go_to_the_template(tmp_path: Path) -> None:
+    """``tools``, a message's other fields, and a request's template arguments over the configured."""
+    directory = save_tokenizer(tmp_path / "tok", 64)
+    (directory / "tokenizer_config.json").write_text(json.dumps(
+        {k: v for k, v in json.loads((directory / "tokenizer_config.json").read_text()).items() if k != "chat_template"}))
+    for name in ("chat_template.jinja", "chat_template.json"):
+        (directory / name).unlink(missing_ok=True)
+    (directory / "chat_template.jinja").write_text(
+        "{% for t in tools or [] %}{{ t['function']['name'] }} {% endfor %}"
+        "{% for m in messages %}{{ m['content'] }} {{ m.get('tool_call_id', '') }} {% endfor %}"
+        "{% if mode == 'short' %}w1{% else %}w2{% endif %}")
+    tok = HFTokenizer(str(directory), template_kwargs={"mode": "long"})
+    plain = tok.encode
+    assert tok.chat([Message("user", "w5")]) == plain("w5  w2")
+    tools = [{"type": "function", "function": {"name": "w3"}}]
+    assert tok.chat([Message("tool", "w5", {"tool_call_id": "w4"})], tools, {"mode": "short"}) == plain("w3 w5 w4 w1")

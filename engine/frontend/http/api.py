@@ -49,8 +49,18 @@ class ContentPart(BaseModel):
 
 
 class ChatMessage(BaseModel):
-    role: Literal["system", "user", "assistant"]
+    role: Literal["system", "user", "assistant", "tool"]
     content: str | list[ContentPart] | None = None
+    tool_calls: list[dict[str, Any]] | None = None
+    tool_call_id: str | None = None
+    name: str | None = None
+    reasoning_content: str | None = None
+    """These four go to the chat template as given (a template may write tool calls and results, and the
+    thinking it keeps); parsing tool calls out of the output is not done here."""
+
+    def extra(self) -> dict[str, Any]:
+        return {k: v for k in ("tool_calls", "tool_call_id", "name", "reasoning_content")
+                if (v := getattr(self, k)) is not None}
 
     def text(self) -> str:
         """The content as one string: text parts are joined; other parts are refused."""
@@ -79,11 +89,26 @@ class OpenAICompletionRequest(BaseModel):
     n: int = 1
     stream: bool = False
     stream_options: StreamOptions | None = None
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: str | dict[str, Any] | None = None
+    """As SGLang: ``none`` leaves the tools out of the prompt, a named function keeps only it; output is not
+    constrained to a call."""
+    chat_template_kwargs: dict[str, Any] | None = None
+    """Over ``frontend.chat_template_kwargs`` for this request (e.g. ``thinking_mode``)."""
     stop: str | list[str] = Field(default_factory=list)
     presence_penalty: float = 0.0
     frequency_penalty: float = 0.0
     ignore_eos: bool = False
     seed: int | None = Field(default=None, ge=-(2**63), lt=2**63)
+
+    def template_tools(self) -> list[dict[str, Any]] | None:
+        """The tools the chat template gets (SGLang's ``serving_chat``)."""
+        if not self.tools or self.tool_choice == "none":
+            return None
+        if isinstance(self.tool_choice, dict):
+            name = (self.tool_choice.get("function") or {}).get("name")
+            return [t for t in self.tools if (t.get("function") or {}).get("name") == name] or None
+        return self.tools
 
 
 @dataclass
@@ -289,8 +314,9 @@ class FrontendManager:
         if chat:
             if not request.messages:
                 raise HTTPException(400, "messages must not be empty")
-            messages = [Message(m.role, m.text()) for m in request.messages]
-            prompt = await asyncio.to_thread(self.tokenizer.chat, messages)
+            messages = [Message(m.role, m.text(), m.extra()) for m in request.messages]
+            tools = request.template_tools()
+            prompt = await asyncio.to_thread(self.tokenizer.chat, messages, tools, request.chat_template_kwargs)
         else:
             if request.prompt is None:
                 raise HTTPException(400, "prompt is required")

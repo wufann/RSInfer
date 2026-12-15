@@ -7,10 +7,11 @@ without the scheduler of stage 2's next step, a model or a GPU.
 from __future__ import annotations
 
 import asyncio
+import json
 import queue
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
@@ -55,8 +56,14 @@ class ByteTokenizer:
     def encode(self, text: str) -> list[int]:
         return list(text.encode())
 
-    def chat(self, messages: Sequence[Message]) -> list[int]:
-        return self.encode("".join(f"{m.role}: {m.content}\n" for m in messages) + "assistant: ")
+    def chat(self, messages: Sequence[Message], tools: Sequence[Mapping[str, Any]] | None = None,
+             template_kwargs: Mapping[str, Any] | None = None) -> list[int]:
+        """``role: content`` lines; a message's other fields, the tools and the arguments as JSON."""
+        head = "".join(f"{k}: {json.dumps(v, sort_keys=True)}\n" for k, v in
+                       (("tools", tools), ("kwargs", template_kwargs)) if v)
+        lines = "".join(f"{m.role}: {m.content}" + (f" {json.dumps(m.extra, sort_keys=True)}" if m.extra else "") + "\n"
+                        for m in messages)
+        return self.encode(head + lines + "assistant: ")
 
     def decode(self, tokens: Sequence[int]) -> str:
         return bytes(t for t in tokens if t != 256).decode(errors="replace")

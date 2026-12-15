@@ -11,7 +11,7 @@ Apache-2.0, LICENSE.sglang): the ``eos_token_id`` of ``config.json`` and ``gener
 
 If the tokenizer has no embedded ``chat_template``, a sibling ``chat_template.jinja`` file is
 loaded when present; template keyword arguments are forwarded from
-``frontend.chat_template_kwargs``, and ``frontend.add_bos`` prepends the tokenizer's BOS token
+``frontend.chat_template_kwargs`` (a request's ``chat_template_kwargs`` over them, and its ``tools``), and ``frontend.add_bos`` prepends the tokenizer's BOS token
 when the tokenizer does not add one automatically.
 """
 
@@ -69,10 +69,14 @@ class HFTokenizer:
             ids.insert(0, self.bos)
         return ids
 
-    def chat(self, messages: Sequence[Message]) -> list[int]:
+    def chat(self, messages: Sequence[Message], tools: Sequence[Mapping[str, Any]] | None = None,
+             template_kwargs: Mapping[str, Any] | None = None) -> list[int]:
+        kwargs = {**self.template_kwargs, **(template_kwargs or {})}
+        if tools:
+            kwargs["tools"] = list(tools)
         prompt = self.tokenizer.apply_chat_template(
-            [{"role": m.role, "content": m.content} for m in messages],
-            tokenize=False, add_generation_prompt=True, **self.template_kwargs)
+            [{**m.extra, "role": m.role, "content": m.content} for m in messages],
+            tokenize=False, add_generation_prompt=True, **kwargs)
         return self.encode(str(prompt))
 
     def decode(self, tokens: Sequence[int]) -> str:
