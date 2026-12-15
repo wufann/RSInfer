@@ -100,6 +100,8 @@ class OpenAICompletionRequest(BaseModel):
     frequency_penalty: float = 0.0
     ignore_eos: bool = False
     seed: int | None = Field(default=None, ge=-(2**63), lt=2**63)
+    separate_reasoning: bool = True
+    """With ``frontend.reasoning_parser``: false leaves the reasoning in ``content`` (SGLang's)."""
 
     def template_tools(self) -> list[dict[str, Any]] | None:
         """The tools the chat template gets (SGLang's ``serving_chat``)."""
@@ -119,6 +121,42 @@ class UserReply:
     reason: FinishReason | None = None
     error: str | None = None
     error_status: int = 503
+    reasoning: str = ""
+    """Of the new text, what the reasoning parser took for reasoning (``reasoning_content``)."""
+
+
+class ReasoningSplit:
+    """``frontend.reasoning_parser = "think"``: a chat answer's text before ``</think>`` is reasoning, the
+    rest content (SGLang's reasoning parsers). It starts in reasoning when the prompt ends with
+    ``<think>`` (the chat template opened it) or the answer starts with it. A piece that may be the
+    start of ``<think>`` (at first) or ``</think>`` waits for the next."""
+
+    OPEN, CLOSE = "<think>", "</think>"
+
+    def __init__(self, opened: bool) -> None:
+        self.reasoning, self.started, self.held = opened, False, ""
+
+    def push(self, text: str, final: bool) -> tuple[str, str]:
+        """``(reasoning, content)`` of ``text``, the next piece of the answer."""
+        s = self.held + text
+        self.held = ""
+        if not self.started and s:
+            if not final and len(s) < len(self.OPEN) and self.OPEN.startswith(s):
+                self.held = s  # may be the answer opening the reasoning itself
+                return "", ""
+            self.started = True
+            if s.startswith(self.OPEN):
+                self.reasoning, s = True, s[len(self.OPEN):]
+        if not self.reasoning:
+            return "", s
+        at = s.find(self.CLOSE)
+        if at >= 0:
+            self.reasoning = False
+            return s[:at], s[at + len(self.CLOSE):]
+        if not final:
+            keep = next((k for k in range(min(len(s), len(self.CLOSE) - 1), 0, -1) if self.CLOSE.startswith(s[-k:])), 0)
+            s, self.held = s[:len(s) - keep], s[len(s) - keep:]
+        return s, ""
 
 
 @dataclass
@@ -134,6 +172,7 @@ class RequestState:
     incarnation: int | None = None
     """The scheduler instance it was sent to; ``None`` until it was."""
     last_active: float = field(default_factory=time.monotonic)
+    split: ReasoningSplit | None = None
     started: float = field(default_factory=time.monotonic)
     first_token: float | None = None
     cached: tuple[int, int] = (0, 0)
@@ -144,12 +183,16 @@ class FrontendManager:
     def __init__(self, model: str, tokenizer: Tokenizer, detokenizer: Detokenizer, channel: Channel,
                  identity: Callable[[], str], *, max_tokens: int = 4096, default_max_tokens: int = 16,
                  max_context_len: int = 0, max_requests: int = 1024, response_timeout_s: float = 120.0,
-                 paused: Callable[[], bool] = lambda: False) -> None:
+                 paused: Callable[[], bool] = lambda: False, reasoning_parser: str = "") -> None:
         self.model, self.tokenizer, self.detokenizer, self.channel = model, tokenizer, detokenizer, channel
         self._model_json = json.dumps(model, ensure_ascii=False)
         self.identity, self.max_tokens, self.max_requests = identity, max_tokens, max_requests
         self.default_max_tokens, self.max_context_len = default_max_tokens, max_context_len
         self.metrics = Metrics()
+        if reasoning_parser not in ("", "think"):
+            raise ValueError(f"frontend.reasoning_parser = {reasoning_parser!r}: '' or 'think'")
+        self.think_open = tokenizer.encode(ReasoningSplit.OPEN)[-1] if reasoning_parser else None
+        """The token a prompt ends with when the chat template opened the reasoning."""
         self.response_timeout_s = response_timeout_s
         self.uid_counter = secrets.randbits(30) << 32
         self.ack_map: dict[int, list[UserReply]] = {}
@@ -287,7 +330,10 @@ class FrontendManager:
                 reason = "stop"
                 await self._send_abort(uid, state, "stop string matched")
             state.finished = reason is not None
-            self._ack(UserReply(uid, piece.text, state.finished, reason))
+            text, reasoning = piece.text, ""
+            if state.split is not None:
+                reasoning, text = state.split.push(piece.text, state.finished)
+            self._ack(UserReply(uid, text, state.finished, reason, reasoning=reasoning))
 
     async def submit(self, request: OpenAICompletionRequest, *, chat: bool) -> int:
         self.entering += 1  # before the gate: a change closing it now still sees this request
@@ -332,7 +378,10 @@ class FrontendManager:
         self.uid_counter += 1
         self.ack_map[uid], self.event_map[uid] = [], asyncio.Event()
         identity = self.identity()
-        self.states[uid] = RequestState(self.detokenizer.open(stops), len(prompt), identity, identities=[identity])
+        split = ReasoningSplit(prompt[-1] == self.think_open) \
+            if chat and self.think_open is not None and request.separate_reasoning else None
+        self.states[uid] = RequestState(self.detokenizer.open(stops), len(prompt), identity, identities=[identity],
+                                        split=split)
         new = NewRequest(uid, Column.of("i64", prompt),
                          SamplingParams(request.temperature, request.top_p, request.top_k, request.seed),
                          limit, [] if request.ignore_eos else list(self.tokenizer.stop_token_ids))
@@ -429,14 +478,17 @@ class FrontendManager:
                         txt = json.dumps(ack.incremental_output, ensure_ascii=False)
                         yield f'{cmpl_prefix}{now}{model_mid}"text": {txt}}}]}}\n\n'.encode()
                     else:
-                        dlt = (f'{{"content": {json.dumps(ack.incremental_output, ensure_ascii=False)}}}'
-                               if ack.incremental_output else "{}")
+                        parts = {k: v for k, v in (("reasoning_content", ack.reasoning),
+                                                   ("content", ack.incremental_output)) if v}
+                        dlt = json.dumps(parts, ensure_ascii=False)
                         yield f'{chat_prefix}{now}{model_mid}"delta": {dlt}}}]}}\n\n'.encode()
                     continue
                 delta: dict[str, str] = {}
                 if first_chunk and chat:
                     delta["role"] = "assistant"
                 first_chunk = False
+                if ack.reasoning:
+                    delta["reasoning_content"] = ack.reasoning
                 if ack.incremental_output:
                     delta["content"] = ack.incremental_output
                 reason = ack.reason if ack.reason in ("stop", "length") else ("stop" if ack.finished else None)
@@ -513,15 +565,17 @@ def create_app(manager: FrontendManager) -> FastAPI:
             return StreamingResponse(manager.stream_completions(uid, chat, usage), media_type="text/event-stream",
                                      headers=headers)
 
-        async def collect() -> tuple[str, UserReply]:
+        async def collect() -> tuple[str, str, UserReply]:
             chunks: list[str] = []
+            thought: list[str] = []
             async for ack in manager.wait_for_ack(uid):
                 if ack.error:
                     raise HTTPException(ack.error_status, ack.error, headers={"Retry-After": str(RETRY_AFTER_S)}
                                         if ack.error_status == 503 else None)
                 chunks.append(ack.incremental_output)
+                thought.append(ack.reasoning)
                 if ack.finished:
-                    return "".join(chunks), ack
+                    return "".join(chunks), "".join(thought), ack
             raise HTTPException(503, "scheduler ended without a final result")
 
         task = asyncio.create_task(collect())
@@ -531,10 +585,13 @@ def create_app(manager: FrontendManager) -> FastAPI:
                 if await request.is_disconnected():
                     await manager.abort_user(uid)
                     raise HTTPException(499, "client disconnected")
-            content, last = task.result()
+            content, reasoning, last = task.result()
             reason = last.reason if last.reason in ("stop", "length") else "stop"
             choice: dict[str, Any] = {"index": 0, "finish_reason": reason}
-            choice.update({"message": {"role": "assistant", "content": content}} if chat else {"text": content})
+            message: dict[str, Any] = {"role": "assistant", "content": content}
+            if manager.states[uid].split is not None:
+                message["reasoning_content"] = reasoning or None
+            choice.update({"message": message} if chat else {"text": content})
             return JSONResponse({"id": f"{'chatcmpl' if chat else 'cmpl'}-{uid}",
                                  "object": "chat.completion" if chat else "text_completion",
                                  "created": int(time.time()), "model": manager.model, "choices": [choice],

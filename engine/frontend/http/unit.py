@@ -77,6 +77,7 @@ class Unit:
                                   lambda: str(control.identity), max_tokens=config["frontend.max_tokens"],
                                   default_max_tokens=config["frontend.default_max_tokens"],
                                   max_context_len=config["frontend.max_context_len"],
+                                  reasoning_parser=config["frontend.reasoning_parser"],
                                   max_requests=config["frontend.max_requests"],
                                   response_timeout_s=config["frontend.response_timeout_s"],
                                   paused=lambda: bool(getattr(control, "paused", False)))

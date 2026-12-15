@@ -15,7 +15,7 @@ import pytest
 import frontend.transport as transport
 from frontend.detok.unit import Detokenizer
 from core.contracts.requests import Load
-from frontend.http.api import OpenAICompletionRequest
+from frontend.http.api import OpenAICompletionRequest, ReasoningSplit
 from tests.units.frontend.support import ByteTokenizer, FakeSupervisor, Frontend, ScriptScheduler
 
 
@@ -518,3 +518,41 @@ def test_tool_messages_tools_and_template_arguments_reach_the_chat_template(serv
     assert prompt(tools=tools, tool_choice="none").startswith("user: list\n")
     named = prompt(tools=tools, tool_choice={"type": "function", "function": {"name": "cat"}})
     assert named.startswith(f"tools: {json.dumps(tools[1:], sort_keys=True)}\n")
+
+
+def test_the_think_parser_splits_reasoning_from_content_whatever_the_pieces() -> None:
+    whole = "step one</think>the answer"
+    for size in (1, 3, 7, len(whole)):
+        split = ReasoningSplit(opened=True)
+        pieces = [whole[i:i + size] for i in range(0, len(whole), size)]
+        out = [split.push(p, final=i == len(pieces) - 1) for i, p in enumerate(pieces)]
+        assert "".join(r for r, _ in out) == "step one" and "".join(c for _, c in out) == "the answer"
+    split = ReasoningSplit(opened=False)
+    assert split.push("<think>hm", False) == ("hm", "") and split.push("</thi", False) == ("", "")
+    assert split.push("nk>ok", True) == ("", "ok")
+    assert ReasoningSplit(opened=False).push("plain </think> text", True) == ("", "plain </think> text")
+    unfinished = ReasoningSplit(opened=True)
+    assert unfinished.push("cut </th", False) == ("cut ", "") and unfinished.push("", True) == ("</th", "")
+
+
+def test_reasoning_content_comes_apart_with_the_think_parser_unless_the_request_says_not() -> None:
+    scheduler = ScriptScheduler("<think>plan</think>done")
+    front = Frontend(scheduler, config={"frontend.reasoning_parser": "think"})
+    try:
+        with httpx.Client(base_url=front.url, timeout=10) as client:
+            body = {"model": "toy", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}
+            message = client.post("/v1/chat/completions", json=body).json()["choices"][0]["message"]
+            assert message == {"role": "assistant", "content": "done", "reasoning_content": "plan"}
+            with client.stream("POST", "/v1/chat/completions", json={**body, "stream": True}) as stream:
+                frames = [json.loads(line[6:]) for line in stream.iter_lines()
+                          if line.startswith("data: ") and line != "data: [DONE]"]
+            deltas = [f["choices"][0]["delta"] for f in frames]
+            assert "".join(d.get("reasoning_content", "") for d in deltas) == "plan"
+            assert "".join(d.get("content", "") for d in deltas) == "done"
+            off = client.post("/v1/chat/completions", json={**body, "separate_reasoning": False}).json()
+            assert off["choices"][0]["message"] == {"role": "assistant", "content": "<think>plan</think>done"}
+            text = client.post("/v1/completions", json={"model": "toy", "prompt": "x", "max_tokens": 64}).json()
+            assert text["choices"][0]["text"] == "<think>plan</think>done"  # completions are not chat answers
+    finally:
+        front.close()
+        scheduler.close()
