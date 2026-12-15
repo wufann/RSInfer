@@ -471,6 +471,7 @@ def test_metrics_are_named_as_sglang_s_and_count_requests_cache_hits_and_load(
         after = samples(response.text)
     assert after["sglang:prompt_tokens_total"] == sum(prompts)
     assert after["sglang:generation_tokens_total"] == 2 * 4 and after["sglang:num_requests_total"] == 2
+    assert after["sglang:spec_verify_calls_total"] == 2 * 3  # a token a step: the first, then three steps each
     assert after['sglang:cached_tokens_total{cache_source="device"}'] == 10
     assert after['sglang:cached_tokens_total{cache_source="host"}'] == 4
     assert after["sglang:num_running_reqs"] == 0 and after["sglang:num_queue_reqs"] == 0  # none open now

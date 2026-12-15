@@ -190,6 +190,8 @@ class RequestState:
     split: ReasoningSplit | None = None
     started: float = field(default_factory=time.monotonic)
     first_token: float | None = None
+    steps: int = 0
+    """Scheduler steps that gave it tokens: its prefill's, then one per decode (or verify) step."""
     cached: tuple[int, int] = (0, 0)
     """Prompt tokens from the prefix cache: (on the device, from a lower tier); ``TokenEvents.cached``."""
 
@@ -333,8 +335,10 @@ class FrontendManager:
                 continue
             if uid in events.cached:
                 state.cached = events.cached[uid]
-            if new_tokens and state.first_token is None:
-                state.first_token = now_mono
+            if new_tokens:
+                state.steps += 1
+                if state.first_token is None:
+                    state.first_token = now_mono
             state.last_epoch = epoch
             if events.identity not in state.identities:
                 state.identities.append(events.identity)
@@ -461,7 +465,7 @@ class FrontendManager:
         if state is not None and state.incarnation is not None:  # it reached a scheduler
             self.metrics.ended(state.prompt_tokens, state.completion_tokens, state.cached,
                                None if state.first_token is None else state.first_token - state.started,
-                               time.monotonic() - state.started)
+                               time.monotonic() - state.started, max(state.steps - 1, 0))
         self.ack_map.pop(uid, None)
         self.event_map.pop(uid, None)
         if not self.states:

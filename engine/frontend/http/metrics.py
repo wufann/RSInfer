@@ -55,16 +55,18 @@ class Histogram:
 
 class Metrics:
     def __init__(self) -> None:
-        self.prompt_tokens = self.generation_tokens = self.requests = 0
+        self.prompt_tokens = self.generation_tokens = self.requests = self.decode_steps = 0
         self.cached = {"device": 0, "host": 0}
         self.ttft, self.e2e = Histogram(TTFT_BUCKETS), Histogram(E2E_BUCKETS)
         self.load: Load | None = None
         """The scheduler's, as its last token events said."""
 
     def ended(self, prompt: int, completion: int, cached: tuple[int, int], ttft: float | None,
-              e2e: float) -> None:
-        """A request that reached the scheduler ended (finished, failed or was cancelled)."""
+              e2e: float, decode_steps: int = 0) -> None:
+        """A request that reached the scheduler ended (finished, failed or was cancelled). ``decode_steps``:
+        the steps after its first token that gave it tokens (with speculation, its verifications)."""
         self.requests += 1
+        self.decode_steps += decode_steps
         self.prompt_tokens += prompt
         self.generation_tokens += completion
         self.cached["device"] += cached[0]
@@ -92,6 +94,10 @@ class Metrics:
                [f"sglang:cached_tokens_total{_labels(base | {'cache_source': source})} {n}"
                 for source, n in self.cached.items()])
         counter("sglang:num_requests", "Requests that ended.", self.requests)
+        # SGLang's count of verifications: with it, generation tokens less requests less these are the
+        # accepted drafts (InferenceMINI's spec_decode reader). Without speculation every one accepts none.
+        counter("sglang:spec_verify_calls", "Decode steps that gave a request tokens, summed over the requests "
+                "that ended.", self.decode_steps)
         load = self.load
         # With no request open the scheduler holds none, whatever it said last.
         running, waiting = (load.running, load.waiting) if load is not None and open_requests else (0, 0)
