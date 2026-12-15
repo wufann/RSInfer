@@ -26,12 +26,12 @@ from .api import FrontendManager, Gate, create_app
 
 class Server:
     def __init__(self, manager: FrontendManager, host: str, port: int,
-                 start_timeout: float, shutdown_timeout: float) -> None:
+                 start_timeout: float, shutdown_timeout: float, keep_alive: float = 5.0) -> None:
         self.manager = manager
         self.app = create_app(manager)
         self.server = uvicorn.Server(uvicorn.Config(
             self.app, host=host, port=port, loop="auto", http="auto", log_level="warning",
-            timeout_graceful_shutdown=max(1, int(shutdown_timeout / 2))))
+            timeout_keep_alive=max(1, int(keep_alive)), timeout_graceful_shutdown=max(1, int(shutdown_timeout / 2))))
         self.thread = threading.Thread(target=self.server.run, name="frontend-http", daemon=True)
         self.start_timeout, self.shutdown_timeout = start_timeout, shutdown_timeout
         self.host, self.port = host, port
@@ -82,7 +82,8 @@ class Unit:
                                   response_timeout_s=config["frontend.response_timeout_s"],
                                   paused=lambda: bool(getattr(control, "paused", False)))
         server = Server(manager, config["frontend.http_bind"], config["frontend.http_port"],
-                        config["frontend.start_timeout_s"], config["frontend.shutdown_timeout_s"])
+                        config["frontend.start_timeout_s"], config["frontend.shutdown_timeout_s"],
+                        config["frontend.keep_alive_s"])
         ctx.effect(server.start, "HTTP server and record streams")
         ctx.on_action("drain", Gate(manager))  # the engine's gate for changes (doc/specs/empty-apply.md)
         ctx.provide("frontend.http@1", server)

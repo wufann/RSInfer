@@ -558,3 +558,16 @@ def test_reasoning_content_comes_apart_with_the_think_parser_unless_the_request_
     finally:
         front.close()
         scheduler.close()
+
+
+
+def test_idle_connections_stay_open_as_long_as_configured() -> None:
+    """AIPerf pools connections: one uvicorn closed under it after its default 5 s fails a request
+    (ClientOSError at AgentX concurrency 32)."""
+    scheduler = ScriptScheduler()
+    front = Frontend(scheduler)
+    try:
+        assert front.server.server.config.timeout_keep_alive == 900
+    finally:
+        front.close()
+        scheduler.close()

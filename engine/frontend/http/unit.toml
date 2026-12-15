@@ -26,5 +26,6 @@ actions = ["drain"]  # the engine's gate for changes (doc/specs/empty-apply.md)
 "frontend.io_timeout_s" = { type = "float", default = 2.0, binding = "startup" }
 "frontend.reasoning_parser" = { type = "str", default = "", binding = "startup", doc = "think: a chat answer's text before </think> comes as reasoning_content (from the start when the prompt ends with <think>); empty: all is content." }
 "frontend.response_timeout_s" = { type = "float", default = 120.0, binding = "startup", doc = "Maximum silence between scheduler responses; request cleanup still sends cancellation." }
+"frontend.keep_alive_s" = { type = "float", default = 900.0, binding = "startup", doc = "How long an idle client connection stays open (uvicorn's timeout_keep_alive). A client that pools connections (AIPerf) and finds one closed under it fails that request; SGLang's AgentX recipe keeps them 900 s." }
 "frontend.start_timeout_s" = { type = "float", default = 15.0, binding = "startup" }
 "frontend.shutdown_timeout_s" = { type = "float", default = 10.0, binding = "startup" }
