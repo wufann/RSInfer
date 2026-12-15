@@ -2,6 +2,8 @@
 
 Named as SGLang's, so that AgentX's result tools read them as an SGLang server's (InferenceMINI's
 ``infx/results/agentic/backends/sglang.py``: token totals, prefix cache hits by tier, KV usage).
+A counter's HELP and TYPE name it with ``_total``, as
+prometheus_client writes them: the text parser that AIPerf uses takes ``x_total`` for counter ``x`` only then.
 Token totals count requests when they end, as SGLang's do; what the scheduler holds (``Load``) comes
 with its token events now and then. Those of RSInfer's own are named ``rsinfer:``; the engine's
 identity is one of them (a label of its own series: one that changes would restart every counter's
@@ -79,14 +81,14 @@ class Metrics:
             lines.extend([f"# HELP {name} {help_}", f"# TYPE {name} {kind}", *samples])
 
         def counter(name: str, help_: str, value: int, labels: dict[str, str] = base) -> None:
-            metric(name, "counter", help_, [f"{name}_total{_labels(labels)} {value}"])
+            metric(f"{name}_total", "counter", help_, [f"{name}_total{_labels(labels)} {value}"])
 
         def gauge(name: str, help_: str, values: list[tuple[dict[str, str], float]]) -> None:
             metric(name, "gauge", help_, [f"{name}{_labels(labels)} {value}" for labels, value in values])
 
         counter("sglang:prompt_tokens", "Prompt tokens of the requests that ended.", self.prompt_tokens)
         counter("sglang:generation_tokens", "Output tokens of the requests that ended.", self.generation_tokens)
-        metric("sglang:cached_tokens", "counter", "Prompt tokens taken from the prefix cache, by tier.",
+        metric("sglang:cached_tokens_total", "counter", "Prompt tokens taken from the prefix cache, by tier.",
                [f"sglang:cached_tokens_total{_labels(base | {'cache_source': source})} {n}"
                 for source, n in self.cached.items()])
         counter("sglang:num_requests", "Requests that ended.", self.requests)

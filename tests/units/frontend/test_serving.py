@@ -465,6 +465,9 @@ def test_metrics_are_named_as_sglang_s_and_count_requests_cache_hits_and_load(
         prompts = [len(scheduler.new.get(timeout=2).prompt) for _ in range(2)]
         response = client.get("/metrics")
         assert response.headers["content-type"].startswith("text/plain")
+        # as prometheus_client writes a counter: the text parser AIPerf uses takes it as counter sglang:prompt_tokens
+        assert "# TYPE sglang:prompt_tokens_total counter" in response.text
+        assert "# TYPE sglang:cached_tokens_total counter" in response.text
         after = samples(response.text)
     assert after["sglang:prompt_tokens_total"] == sum(prompts)
     assert after["sglang:generation_tokens_total"] == 2 * 4 and after["sglang:num_requests_total"] == 2
