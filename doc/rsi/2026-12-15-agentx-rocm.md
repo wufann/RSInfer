@@ -85,11 +85,33 @@ RSInfer：flydsl 后端，GPU 0–3，DP4+EP4，radix 开，`--max-context 26214
 - `osl_mismatch_count` 0：每个请求的输出长度都等于 trace 要求的（AIPerf 按场景要求发 `ignore_eos`）。
 - 服务端的设备命中率和 AIPerf 算的理论命中率只差 0.2–0.8 个百分点：DP4 的按前缀选域加上 L1 前缀缓存，基本拿到了全部可能的命中。
 - 状态池远不是约束：c32 时 `token_usage` 最大 1.8%（KV 页和 SWA 槽里被请求占着的最多的那种）。是否要 HiCache（P5）：L1 被淘汰的部分几乎没有，按计划的判据 P5 可以降级。
-- 4 张卡上 c32 的 output 吞吐 113 tok/s/GPU，P90 交互性 10 tok/s；SGLang 的对照还在跑（见 §5）。
+- 4 张卡上 c32 的 output 吞吐 113 tok/s/GPU，P90 交互性 10 tok/s。
+
+SGLang 对照（同一台机器，镜像里的 SGLang 1.0，InferenceMINI recipe 的 TP2 参数，GPU 0–1，不开 DSpark，radix 开）：
+
+| 引擎 | 并发 | 成功 / 总数 | output tok/s/GPU | P90 E2E 归一化交互性 | P50 TTFT（s） | GPU 命中率（服务端 / 理论） |
+|---|---|---|---|---|---|---|
+| SGLang TP2 | 4 | 340 / 347 | 111.1 | 96.6 | 0.22 | 0.938 / 0.943 |
+| SGLang TP2 | 8 | 474 / 489 | 166.0 | 74.0 | 0.38 | 0.957 / 0.962 |
+| SGLang TP2 | 16 | 692 / 724 | 279.9 | 72.5 | 0.36 | 0.951 / 0.955 |
+
+差距很大：c8 时每卡吞吐 166 对 33.5（5 倍），P90 交互性 74 对 17。拆开看，SGLang 的 TPOT P50 4.7 ms（`--enable-amd-monokernel` 的 decode），RSInfer 25 ms（DP4+EP4，每层两次 MoRI 交换，为 8K/1K 大并发调的配置）；TTFT P50 0.38 s 对 1.53 s。命中率两边相当，所以差距在 decode 的单步延迟和 prefill 的速度，不在缓存。c32 的 SGLang 点在暂停测试时没跑完。
+
+A/B（单次，FAST，和上表 RSInfer 同配置）：
+
+| 改动 | c8 out tok/s/GPU / P90 交互性 / P50 TTFT | c16 |
+|---|---|---|
+| 基线 | 33.5 / 17.4 / 1.53 | 60.9 / 14.1 / 2.84 |
+| 分词前缀缓存 | 33.4 / 17.8 / 1.64 | 61.3 / 13.4 / 2.78 |
+| 分词缓存 + `policy-lpm` | 33.2 / 18.3 / 1.61 | 63.7 / 14.3 / 2.80 |
+| 分词缓存 + token budget 16384 | | 53.6 / 13.0 / 2.68 |
+
+分词缓存和 LPM 都在噪声附近（单次，没有 ABAB）；token budget 加大到 16384 明显变差（prefill 一步更长，decode 等得更久）。
 
 ## 5. 还没做的
 
-- SGLang 对照（recipe 的 TP2，不开 DSpark，c4–c32）；分词缓存、`policy-lpm`、token budget 16384 的 A/B；T2.1 的切块对照（`t21.sh`：token budget 2048，prompt 长度取 2048 的倍数加 16–100，冷 prefill 和命中前缀的切法相同）。这些已经排在 b08 上。
+- 测试按要求暂停（2026-12-15 15:40 UTC）：SGLang c32、T2.1 的切块对照（`t21.sh`：token budget 2048，prompt 取 2048 的倍数加 16–100，冷 prefill 和命中前缀切法相同）没跑。
+- HiCache 在 ROCm 上：pinned slab 约 5 GiB/s 分配，拷贝 SWA 槽 42–50 GB/s、KV 页 8–42 GB/s（`probe_hicache_rocm.py`）；DS 1017 的布局在引擎上恢复（T5.3）没做。
 
 - T2.1 的切块对照；T2.2 的 512K、1M（要 `--max-context 1048576`，graph 和持久 batch 的代价没量）。
 - T2.3、T2.4：`max_context_len` 对 decode TPOT 的影响，槽池压力的 PROBE。
