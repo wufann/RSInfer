@@ -202,6 +202,8 @@ class Plans:
         self._prepared_prefill = None
         for backend in self.eager.backends:
             backend.prepare(batch, plan, PlanKey("prefill", 0))
+        for fetcher in self.eager.fetchers:  # as EagerPlan.run: ranks that share tables fetch together
+            fetcher.fetch(input_ids, positions)
         out = self.eager.model.forward_hidden(input_ids, positions, last_index)
         self._prepared_prefill = (batch, plan)
         return out
@@ -250,6 +252,8 @@ class Plans:
                 raise StaleGraph(f"no ready verify graph holds {need} rows, and graphs are required")
         for backend in self.eager.backends:
             backend.prepare(batch, view, PlanKey("decode", 0))
+        for fetcher in self.eager.fetchers:
+            fetcher.fetch(input_ids, positions)
         every = torch.arange(input_ids.shape[0], device=input_ids.device)
         return self.eager.model.forward_hidden(input_ids, positions, every)
 
