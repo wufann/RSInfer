@@ -240,6 +240,7 @@ def test_a_waiting_request_waits_for_its_prefix_from_host_memory_and_then_starts
     assert not led.defer(2, PROMPT) and led.match(2, PROMPT) == 192
     got = led.admit(2, PROMPT, 210, 3)
     assert got is not None and got.prefix == 192 and led.check() == []
+    assert led.host_hit(2) == 192 and led.host_hit(2) == 0  # all of it came up from host memory, told once
 
 
 def test_requests_that_want_the_same_checkpoint_wait_for_one_restore() -> None:

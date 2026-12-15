@@ -27,7 +27,7 @@ from core.common.result import Ok, Result, fail
 from core.context.config import ConfigEntry
 from core.contracts.columns import Column
 from core.contracts.records import Sampled
-from core.contracts.requests import REQUESTS, TOKENS, AbortRequest, NewRequest, Requests, TokenEvents
+from core.contracts.requests import REQUESTS, TOKENS, AbortRequest, Load, NewRequest, Requests, TokenEvents
 from core.contracts.serving import ReturnRoute
 from core.ipc.channels import Channels
 from core.ipc.config import IpcTunables
@@ -69,10 +69,13 @@ class TokenizerUnit:
 
 class ScriptScheduler:
     """Serves ``text`` one token per step to every request, on a thread of its own. ``hold``:
-    accept requests but send nothing; ``refuse``: refuse every request with this message."""
+    accept requests but send nothing; ``refuse``: refuse every request with this message. Each
+    request's first tokens say it took ``cached`` from the prefix cache; every step's carry ``load``."""
 
     def __init__(self, text: str = "你好，世界!", *, hold: bool = False, refuse: str = "") -> None:
         self.text, self.hold, self.refuse = text, hold, refuse
+        self.cached: tuple[int, int] = (0, 0)
+        self.load: Load | None = None
         self.identity = "v1"
         self.new: queue.Queue[NewRequest] = queue.Queue()
         self.aborts: queue.Queue[AbortRequest] = queue.Queue()
@@ -92,6 +95,7 @@ class ScriptScheduler:
                                                shm_name="", tun=TUN, replaceable=True)
             table = RequestTable()
             replies: dict[int, list[int]] = {}
+            told: set[int] = set()
             route: StreamAddress | None = None
             epoch = 0
             self.ready.set()
@@ -134,7 +138,10 @@ class ScriptScheduler:
                 table.start_step(epoch, rows)
                 sampled = Sampled(Column.of("i32", rows), Column.of("i32", [1] * len(rows)),
                                   Column.of("i64", [replies[rid].pop(0) for rid in rows.values()]))
-                emit(table.sample(epoch, self.identity, sampled))
+                fresh = [rid for rid in rows.values() if rid not in told]
+                told.update(fresh)
+                emit(msgspec.structs.replace(table.sample(epoch, self.identity, sampled), load=self.load,
+                                             cached={rid: self.cached for rid in fresh}))
                 for rid in table.retire(epoch):
                     replies.pop(rid)
                     table.reap(rid)

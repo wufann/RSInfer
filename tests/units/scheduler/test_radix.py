@@ -491,3 +491,17 @@ def test_declarative_custom_slot_kind_track_and_snapshot_modes() -> None:
             StateDecl("ring.slots", 1, {"r": ((8, 8), "u8")}, "slot",
                       checkpoint_mode="snapshot", slots_per_request=2),
         ])
+
+
+def test_usage_counts_what_requests_hold_and_what_only_the_tree_holds_as_free() -> None:
+    led = ledger()
+    prompt = list(range(1000, 1200))
+    run(led, 1, prompt, 1, 200, admit=210)  # 14 pages for 210 tokens, a running state and two tracking slots
+    led.commit(1, prompt)
+    held = led.usage()
+    assert held[KV] == (14, 64, PAGE) and held[GDN][1:] == (20, 0)
+    assert held[GDN][0] == 20 - len(led.free[GDN]) - sum(1 for n in led.tree._nodes() if n.state is not None
+                                                         and n.state_lock == 0)
+    led.release(1, 1, prompt)
+    assert led.usage() == {KV: (0, 64, PAGE), GDN: (0, 20, 0)}  # the tree keeps its pages and state, unlocked
+    assert len(led.free[KV]) < 64 and led.host_hit(1) == 0

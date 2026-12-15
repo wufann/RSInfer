@@ -49,6 +49,18 @@ class Requests(msgspec.Struct, frozen=True):
 type FinishReason = Literal["stop", "length", "abort", "version_switch"]
 
 
+class Load(msgspec.Struct, frozen=True):
+    """What the scheduler holds, for the frontend's metrics (``/metrics``): sent with token events
+    now and then, not with every step."""
+
+    waiting: int
+    running: int
+    usage: dict[str, tuple[int, int, int]] = {}
+    """State kind -> (items requests hold, usable items, tokens per item; 0: one per request),
+    summed over the domains. What only the prefix cache holds counts as free: it gives way to
+    requests (SGLang's ``token_usage``). Empty while the ledgers do not say."""
+
+
 class TokenEvents(msgspec.Struct, frozen=True):
     """New tokens of one step for the frontend; ``requests[i]`` owns
     ``tokens[offsets[i]:offsets[i + 1]]``. With overlap a request may get one token past
@@ -63,3 +75,7 @@ class TokenEvents(msgspec.Struct, frozen=True):
     finished: dict[int, FinishReason] = {}
     errors: dict[int, str] = {}
     """Requests the scheduler refused, with why; they also appear in ``finished`` (``abort``)."""
+    cached: dict[int, tuple[int, int]] = {}
+    """Request -> prompt tokens its admission took from the prefix cache: (already on the device,
+    brought up from a lower tier). Sent once, with the first events of the request after it."""
+    load: Load | None = None

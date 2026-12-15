@@ -15,7 +15,7 @@ import pytest
 from core.contracts.requests import NewRequest
 from core.sched.loop import Scheduler
 from tests.framework.support import spec
-from tests.units.scheduler.support import Bed, bed, request, specs
+from tests.units.scheduler.support import CAPACITY, PAGE, Bed, bed, request, specs
 from tests.units.scheduler.units.schedfix.worker.unit import expected
 
 
@@ -552,3 +552,19 @@ def test_multi_domain_prefill_interval_coordinates_chunked_prefills_while_decodi
         }
         assert len(joint_epochs) >= 2  # initial (r1, r2) plus coordinated (r3 remaining chunk, r4)
         check(b, [r1, r2, r3, r4])
+
+
+def test_token_events_tell_the_frontend_each_prefix_cache_hit_and_now_and_then_the_load() -> None:
+    """The fixture worker keeps no pages it did not write itself, so no request here starts from the
+    cache: each says it took nothing from it (the ledgers' own tests count the hits)."""
+    with bed(ranks=1, token_budget=128, config={"alloc.radix_cache": True}) as b:
+        reqs = [request(1, list(range(1, 71)), 2)]
+        b.client.send(reqs)
+        b.run_until(b.finished(1))
+        assert b.client.outputs[1].cached == (0, 0)
+        load = b.client.loads[0]
+        assert load.running == 1 and load.waiting == 0
+        assert {kind: total for kind, (_, total, _) in load.usage.items()} == CAPACITY
+        assert load.usage["kv.paged"][2] == PAGE and load.usage["gdn.slots"][2] == 0
+        assert 0 < load.usage["kv.paged"][0] <= CAPACITY["kv.paged"]
+        check(b, reqs)

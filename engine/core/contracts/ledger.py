@@ -151,6 +151,21 @@ class Ledger(Protocol):
 
 
 @runtime_checkable
+class LedgerUsage(Protocol):
+    """Optional calls of a ledger, for metrics; the scheduler asks a ledger that has them."""
+
+    def usage(self) -> dict[str, tuple[int, int, int]]:
+        """State kind -> (items requests hold, usable items, tokens per item; 0: one per request).
+        What only the prefix cache holds counts as free. Walks the cache: asked now and then."""
+        ...
+
+    def host_hit(self, request: int) -> int:
+        """Of the prefix the request was just admitted with (``Admitted.prefix``), the tokens a lower
+        tier of the cache brought up for it; forgets them."""
+        ...
+
+
+@runtime_checkable
 class LedgerTierFactory(Protocol):
     """Optional multi-tier ledger extension (``ledger.tier@1``) provided by feature packages.
 

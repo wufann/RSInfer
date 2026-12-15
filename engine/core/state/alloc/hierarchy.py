@@ -66,6 +66,8 @@ class Wait:
     call: int
     since: float
     timeout_s: float
+    matched: int = 0
+    """Prompt tokens the GPU cache held of the request when it started waiting."""
 
 
 class HierarchicalLedger:
@@ -98,6 +100,11 @@ class HierarchicalLedger:
         self.probed: set[int] = set()
         self.done: set[int] = set()
         """Waiting requests that waited once and are not held again."""
+        self.lifted: dict[int, tuple[int, int]] = {}
+        """Waiting request -> (tokens the GPU cache held of it, tokens it holds) once a restore it waited for
+        succeeded."""
+        self.hits: dict[int, int] = {}
+        """Request just admitted -> the tokens of its prefix the lower tiers brought up (``host_hit``)."""
         self.stats = {"backups": 0, "restored": 0, "fetched": 0, "failed": 0, "gave_up": 0}
         self.reported: dict[str, int] = dict(self.stats)
         self.reported_at = -STATS_EVERY_S
@@ -140,8 +147,17 @@ class HierarchicalLedger:
     def admit(self, request: int, prompt: Sequence[int], tokens: int, step: int) -> Admitted | None:
         got = self.radix.admit(request, prompt, tokens, step)
         if got is not None:
+            lifted = self.lifted.pop(request, None)
+            if lifted is not None:  # what the restore it waited for added to the GPU cache's match
+                self.hits[request] = max(0, min(got.prefix, lifted[1]) - lifted[0])
             self._forget_waiting(request)
         return got
+
+    def usage(self) -> dict[str, tuple[int, int, int]]:
+        return self.radix.usage()
+
+    def host_hit(self, request: int) -> int:
+        return self.hits.pop(request, 0)
 
     def reserve(self, request: int, upto: int, step: int, speculative: bool = False) -> Reserved | None:
         return self.radix.reserve(request, upto, step, speculative)
@@ -160,6 +176,7 @@ class HierarchicalLedger:
 
     def release(self, request: int, last_step: int, tokens: Sequence[int] = ()) -> None:
         self._forget_waiting(request)
+        self.hits.pop(request, None)
         self.radix.release(request, last_step, tokens)
         self._ended()
         self._forget_chains()
@@ -220,7 +237,7 @@ class HierarchicalLedger:
             if pages * radix.page < shortest:
                 break
             if self.client.has(checkpoint_key(chain[pages - 1])):
-                return self._restore(request, prompt, anchor, pages, "restore")
+                return self._restore(request, prompt, anchor, matched, pages, "restore")
         if not self.remote or request in self.probed:
             return False
         grid = radix.grid // radix.page
@@ -234,12 +251,13 @@ class HierarchicalLedger:
         self.waits[request] = Wait(call, self.clock(), self.probe_timeout_s)
         return True
 
-    def _restore(self, request: int, prompt: Sequence[int], anchor: Node, pages: int, operation: str) -> bool:
+    def _restore(self, request: int, prompt: Sequence[int], anchor: Node, matched: int, pages: int,
+                 operation: str) -> bool:
         radix = self.radix
         chain = self.chains[request][:pages]
         key = checkpoint_key(chain[-1])
         if key in self.restoring:  # another request is bringing it up already
-            self.waits[request] = Wait(self.restoring[key], self.clock(), self.restore_timeout_s)
+            self.waits[request] = Wait(self.restoring[key], self.clock(), self.restore_timeout_s, matched)
             return True
         first = anchor.depth // radix.page
         lease = radix.lease(anchor, pages - first, slot=radix.slot_kind is not None)
@@ -254,7 +272,7 @@ class HierarchicalLedger:
                                 items=restore_items, block_hashes=chain, kv_offset=first)
         self.restores[call] = Restore(key, lease, prompt[:pages * radix.page])
         self.restoring[key] = call
-        self.waits[request] = Wait(call, self.clock(), self.restore_timeout_s)
+        self.waits[request] = Wait(call, self.clock(), self.restore_timeout_s, matched)
         return True
 
     def _restored(self, call: int, ok: bool) -> None:
@@ -266,6 +284,8 @@ class HierarchicalLedger:
             self.radix.end_lease(r.lease)
             self.stats["failed"] += 1
         for request in [q for q, w in self.waits.items() if w.call == call]:
+            if ok:
+                self.lifted[request] = (self.waits[request].matched, len(r.tokens))
             del self.waits[request]
             if not ok:
                 self.done.add(request)  # it computes its prompt instead
@@ -285,7 +305,7 @@ class HierarchicalLedger:
         matched = match.kv if radix.slot_kind is None else anchor.depth
         if pages * radix.page < matched + self.min_restore_tokens:
             return
-        if self._restore(probe.request, probe.prompt, anchor, pages, "fetch_restore"):
+        if self._restore(probe.request, probe.prompt, anchor, matched, pages, "fetch_restore"):
             self.stats["fetched"] += 1
 
     def _inserted(self, request: int, node: Node, tokens: Sequence[int]) -> None:
@@ -350,6 +370,7 @@ class HierarchicalLedger:
         return chain[:pages]
 
     def _forget_waiting(self, request: int) -> None:
+        self.lifted.pop(request, None)
         self.waits.pop(request, None)
         self.checked.pop(request, None)
         self.probed.discard(request)

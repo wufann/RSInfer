@@ -78,7 +78,7 @@ from typing import Any, Literal, Protocol, cast
 import msgspec
 
 from core.contracts.columns import Column, ragged
-from core.contracts.ledger import Ledger
+from core.contracts.ledger import Ledger, LedgerUsage
 from core.contracts.policy import Candidate, ComposePolicy, OrderPolicy, StepView, Take
 from core.contracts.records import (
     STEP_PLAN,
@@ -95,7 +95,7 @@ from core.contracts.records import (
     StateTrack,
     StepFailure,
 )
-from core.contracts.requests import ENDED_BY_CHANGE, REQUESTS, TOKENS, Requests, TokenEvents
+from core.contracts.requests import ENDED_BY_CHANGE, REQUESTS, TOKENS, Load, Requests, TokenEvents
 from core.contracts.serving import ReturnRoute
 from core.ipc.records import OpenRecord, RecordBuilder, decode_record, encode_record, read_sections
 from core.ipc.stream import StreamAddress
@@ -104,6 +104,8 @@ type Answer = Sampled | Resync | StepFailure
 FORCED = ENDED_BY_CHANGE
 """The error of a request a change ended at once (doc/specs/empty-apply.md)."""
 type Kind = Literal["waiting", "prefilling", "decoding"]
+LOAD_EVERY_S = 1.0
+"""Token events carry ``Load`` (the frontend's metrics) at most this often: it walks the ledgers."""
 
 
 class Reader(Protocol):
@@ -350,6 +352,11 @@ class Scheduler:
         self.deferring: dict[int, int] = {}
         """Waiting request -> the domain whose ledger holds it (``Ledger.defer``): its prefix is coming up
         there, so it stays routed there until that ledger lets it go."""
+        self.hits: dict[int, tuple[int, int]] = {}
+        """Admitted request -> (device, host) tokens of its prefix cache hit, until its next events
+        carry them to the frontend (``TokenEvents.cached``)."""
+        self.load_at = -LOAD_EVERY_S
+        """When ``TokenEvents.load`` was last sent."""
         self._idle_gc_armed = False
 
     # ------------------------------------------------------------------ the loop
@@ -979,10 +986,29 @@ class Scheduler:
         if request.reclaimable:
             self._reap(rid)
 
+    def load(self) -> Load:
+        report = self.report()
+        usage: dict[str, tuple[int, int, int]] = {}
+        for ledger in self.ledgers:
+            if isinstance(ledger, LedgerUsage):
+                for kind, (used, total, tokens) in ledger.usage().items():
+                    u, t, _ = usage.get(kind, (0, 0, 0))
+                    usage[kind] = (u + used, t + total, tokens)
+        return Load(report.waiting, report.running, usage)
+
+    def _annotate(self, events: TokenEvents, ids: Sequence[int]) -> TokenEvents:
+        """``events`` with the prefix cache hits of its requests not sent yet, and ``Load`` if due."""
+        cached = {int(rid): self.hits.pop(int(rid)) for rid in ids if int(rid) in self.hits} if self.hits else {}
+        load = None
+        if (now := self.clock()) - self.load_at >= LOAD_EVERY_S:
+            self.load_at, load = now, self.load()
+        return msgspec.structs.replace(events, cached=cached, load=load) if cached or load else events
+
     def _emit(self, events: TokenEvents, epoch: int) -> None:
         req_arr = cast(Sequence[int], events.requests.values())
         if not req_arr:
             return
+        events = self._annotate(events, req_arr)
         first_req = self.table.get(req_arr[0])
         single_route = first_req.route if first_req is not None else None
         if single_route is not None:
@@ -1007,7 +1033,8 @@ class Scheduler:
             starts, flat = ragged("i64", outputs.values())
             self._send(route, TokenEvents(events.identity, Column.of("i64", outputs), starts, flat,
                                           {r: f for r, f in events.finished.items() if r in outputs},
-                                          {r: e for r, e in events.errors.items() if r in outputs}), epoch)
+                                          {r: e for r, e in events.errors.items() if r in outputs},
+                                          {r: c for r, c in events.cached.items() if r in outputs}, events.load), epoch)
 
     def _send(self, route: StreamAddress, events: TokenEvents, epoch: int) -> None:
         outbox = self.routes.get(route)
@@ -1047,6 +1074,7 @@ class Scheduler:
         request = self.table.get(rid)
         if request is None or not request.reclaimable:
             return
+        self.hits.pop(rid, None)
         # A request without a row holds nothing; every ledger forgets what it matched of it.
         targets = self.ledgers if request.row is None else [self._ledger(request)]
         if any(getattr(l, "caches", True) for l in targets):
@@ -1437,6 +1465,8 @@ class Scheduler:
                         other.release(rid, step.epoch, ())
                 request.row = free.pop(0)
                 request.computed = planned = got.prefix  # the cached prefix is computed
+                host = ledger.host_hit(rid) if isinstance(ledger, LedgerUsage) else 0
+                self.hits[rid] = (got.prefix - host, host)
                 step.admitted.append(request)
                 step.added.append(AddedRow(request.row, rid, request.input.sampling))
                 step.assign_all(request.row, got.items)

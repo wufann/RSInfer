@@ -24,7 +24,7 @@ from typing import Any, Literal
 
 import anyio
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from core.contracts.columns import Column
@@ -32,6 +32,8 @@ from core.contracts.requests import ENDED_BY_CHANGE, AbortRequest, FinishReason,
 from core.contracts.sampling import SamplingParams
 from frontend.interfaces import Detokenizer, Message, TextStream, Tokenizer
 from frontend.transport import Channel
+
+from .metrics import Metrics
 
 CLOSED = "the engine is being changed; retry shortly"
 """Why a request is turned away while a change empties the engine."""
@@ -107,6 +109,10 @@ class RequestState:
     incarnation: int | None = None
     """The scheduler instance it was sent to; ``None`` until it was."""
     last_active: float = field(default_factory=time.monotonic)
+    started: float = field(default_factory=time.monotonic)
+    first_token: float | None = None
+    cached: tuple[int, int] = (0, 0)
+    """Prompt tokens from the prefix cache: (on the device, from a lower tier); ``TokenEvents.cached``."""
 
 
 class FrontendManager:
@@ -118,6 +124,7 @@ class FrontendManager:
         self._model_json = json.dumps(model, ensure_ascii=False)
         self.identity, self.max_tokens, self.max_requests = identity, max_tokens, max_requests
         self.default_max_tokens, self.max_context_len = default_max_tokens, max_context_len
+        self.metrics = Metrics()
         self.response_timeout_s = response_timeout_s
         self.uid_counter = secrets.randbits(30) << 32
         self.ack_map: dict[int, list[UserReply]] = {}
@@ -222,6 +229,8 @@ class FrontendManager:
             raise ValueError("malformed TokenEvents offsets")
         now_mono = time.monotonic()
         self._now_sec = int(time.time())
+        if events.load is not None:
+            self.metrics.load = events.load
         pieces = {uid: tokens[offsets[i]:offsets[i + 1]] for i, uid in enumerate(ids)}
         for uid in events.finished:
             pieces.setdefault(uid, [])
@@ -239,6 +248,10 @@ class FrontendManager:
                 status = 503 if events.errors[uid] == ENDED_BY_CHANGE else 400
                 self._ack(UserReply(uid, "", True, error=events.errors[uid], error_status=status))
                 continue
+            if uid in events.cached:
+                state.cached = events.cached[uid]
+            if new_tokens and state.first_token is None:
+                state.first_token = now_mono
             state.last_epoch = epoch
             if events.identity not in state.identities:
                 state.identities.append(events.identity)
@@ -354,16 +367,21 @@ class FrontendManager:
         return True
 
     def forget(self, uid: int) -> None:
-        self.states.pop(uid, None)
+        state = self.states.pop(uid, None)
+        if state is not None and state.incarnation is not None:  # it reached a scheduler
+            self.metrics.ended(state.prompt_tokens, state.completion_tokens, state.cached,
+                               None if state.first_token is None else state.first_token - state.started,
+                               time.monotonic() - state.started)
         self.ack_map.pop(uid, None)
         self.event_map.pop(uid, None)
         if not self.states:
             gc.collect(0)
 
-    def usage(self, uid: int) -> dict[str, int]:
+    def usage(self, uid: int) -> dict[str, Any]:
         state = self.states[uid]
         return dict(prompt_tokens=state.prompt_tokens, completion_tokens=state.completion_tokens,
-                    total_tokens=state.prompt_tokens + state.completion_tokens)
+                    total_tokens=state.prompt_tokens + state.completion_tokens,
+                    prompt_tokens_details={"cached_tokens": sum(state.cached)})
 
     async def stream_completions(self, uid: int, chat: bool, usage: bool = False) -> AsyncGenerator[bytes]:
         """SSE frames. The usage comes in the last frame with choices, or with ``usage``
@@ -446,6 +464,11 @@ def create_app(manager: FrontendManager) -> FastAPI:
         if manager.failure:
             raise HTTPException(503, manager.failure)
         return {"status": "ok"}
+
+    @app.get("/metrics")
+    async def metrics() -> PlainTextResponse:
+        return PlainTextResponse(manager.metrics.render(manager.model, manager.identity(), manager.open_requests()),
+                                 media_type="text/plain; version=0.0.4")
 
     @app.get("/v1/models")
     async def models() -> dict[str, Any]:

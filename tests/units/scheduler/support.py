@@ -28,7 +28,7 @@ from core.common.manifest import load_manifest
 from core.context.config import ConfigEntry
 from core.contracts.columns import Column
 from core.contracts.policy import StepView, Take
-from core.contracts.requests import REQUESTS, TOKENS, AbortRequest, NewRequest, Requests, TokenEvents
+from core.contracts.requests import REQUESTS, TOKENS, AbortRequest, Load, NewRequest, Requests, TokenEvents
 from core.contracts.sampling import SamplingParams
 from core.contracts.serving import ReturnRoute
 from core.contracts.state import StateDecl
@@ -130,6 +130,8 @@ class Output:
     error: str | None = None
     identities: set[str] = field(default_factory=set[str])
     """The identities the steps that gave it tokens ran under."""
+    cached: tuple[int, int] | None = None
+    """Its prefix cache hit (device, host), as the scheduler said (``TokenEvents.cached``)."""
 
 
 class Lookup(Protocol):
@@ -146,6 +148,8 @@ class Client:
         self.out = self.channels.writer(SCHED, "requests")
         self.outputs: dict[int, Output] = {}
         self.pending: list[bytes] = []
+        self.loads: list[Load] = []
+        """``TokenEvents.load`` as it came."""
 
     def send(self, new: Sequence[NewRequest] = (), abort: Sequence[int] = ()) -> None:
         for request in new:
@@ -174,6 +178,10 @@ class Client:
                 self.outputs[rid].finished = reason
             for rid, error in events.errors.items():
                 self.outputs[rid].error = error
+            for rid, cached in events.cached.items():
+                self.outputs[rid].cached = cached
+            if events.load is not None:
+                self.loads.append(events.load)
 
     def close(self) -> None:
         self.channels.close()

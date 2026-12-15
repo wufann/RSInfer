@@ -62,6 +62,14 @@ class JointLedger:
             self.pools[kind].set_capacity(count)
         self.ready = True
 
+    def usage(self) -> dict[str, tuple[int, int, int]]:
+        if not self.ready:
+            return {}
+        return {kind: (p.capacity - len(p.free), p.capacity, 0 if p.slot else p.page) for kind, p in self.pools.items()}
+
+    def host_hit(self, request: int) -> int:
+        return 0
+
     def fits(self, tokens: int) -> bool:
         return self.ready and all(pool.count(tokens) <= pool.capacity for pool in self.pools.values())
 

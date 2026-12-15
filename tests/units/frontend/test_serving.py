@@ -14,6 +14,7 @@ import pytest
 
 import frontend.transport as transport
 from frontend.detok.unit import Detokenizer
+from core.contracts.requests import Load
 from frontend.http.api import OpenAICompletionRequest
 from tests.units.frontend.support import ByteTokenizer, FakeSupervisor, Frontend, ScriptScheduler
 
@@ -408,9 +409,9 @@ def test_include_usage_sends_the_usage_in_a_frame_of_its_own_before_done(
                 frames = [line[6:] for line in stream.iter_lines() if line.startswith("data: ")]
             assert frames[-1] == "[DONE]"
             chunks = [json.loads(frame) for frame in frames[:-1]]
-            usage = {"prompt_tokens": len(scheduler.new.get(timeout=2).prompt), "completion_tokens": 4,
-                     "total_tokens": 0}
-            usage["total_tokens"] = usage["prompt_tokens"] + 4
+            prompt = len(scheduler.new.get(timeout=2).prompt)
+            usage = {"prompt_tokens": prompt, "completion_tokens": 4, "total_tokens": prompt + 4,
+                     "prompt_tokens_details": {"cached_tokens": 0}}
             if include:
                 assert chunks[-1]["choices"] == [] and chunks[-1]["usage"] == usage
                 assert chunks[-1]["id"] == chunks[0]["id"] and chunks[-1]["object"] == chunks[0]["object"]
@@ -436,3 +437,58 @@ def test_content_given_as_text_parts_is_joined(serving: tuple[str, ScriptSchedul
         response = client.post("/v1/chat/completions", json={"model": "toy",
                                                              "messages": [{"role": "user", "content": image}]})
         assert response.status_code == 400 and "text content parts" in response.json()["error"]["message"]
+
+
+def samples(text: str) -> dict[str, float]:
+    """``name{labels}`` -> value of a Prometheus text exposition, ``model_name`` left out."""
+    out: dict[str, float] = {}
+    for line in text.splitlines():
+        if line and not line.startswith("#"):
+            key, value = line.rsplit(" ", 1)
+            out[key.replace('model_name="toy",', "").replace('{model_name="toy"}', "")] = float(value)
+    return out
+
+
+def test_metrics_are_named_as_sglang_s_and_count_requests_cache_hits_and_load(
+    serving: tuple[str, ScriptScheduler],
+) -> None:
+    url, scheduler = serving
+    scheduler.text, scheduler.cached = "abc", (5, 2)
+    scheduler.load = Load(waiting=3, running=2, usage={"kv.paged": (30, 100, 64), "swa.slots": (9, 10, 0)})
+    with httpx.Client(base_url=url, timeout=10) as client:
+        before = samples(client.get("/metrics").text)
+        assert before["sglang:prompt_tokens_total"] == 0 and before["sglang:num_running_reqs"] == 0
+        assert before['rsinfer:engine_info{identity="v1"}'] == 1
+        data = client.post("/v1/completions", json={"model": "toy", "prompt": "x" * 10, "max_tokens": 8}).json()
+        assert data["usage"]["prompt_tokens_details"] == {"cached_tokens": 7}
+        client.post("/v1/chat/completions", json={"model": "toy", "messages": [{"role": "user", "content": "hi"}]})
+        prompts = [len(scheduler.new.get(timeout=2).prompt) for _ in range(2)]
+        response = client.get("/metrics")
+        assert response.headers["content-type"].startswith("text/plain")
+        after = samples(response.text)
+    assert after["sglang:prompt_tokens_total"] == sum(prompts)
+    assert after["sglang:generation_tokens_total"] == 2 * 4 and after["sglang:num_requests_total"] == 2
+    assert after['sglang:cached_tokens_total{cache_source="device"}'] == 10
+    assert after['sglang:cached_tokens_total{cache_source="host"}'] == 4
+    assert after["sglang:num_running_reqs"] == 0 and after["sglang:num_queue_reqs"] == 0  # none open now
+    assert after["sglang:token_usage"] == 0.9 and after["sglang:max_total_num_tokens"] == 6400
+    assert after['rsinfer:state_used{kind="kv.paged"}'] == 30 and after['rsinfer:state_items{kind="swa.slots"}'] == 10
+    assert after['sglang:time_to_first_token_seconds_bucket{le="+Inf"}'] == 2
+    assert after["sglang:e2e_request_latency_seconds_count"] == 2
+
+
+def test_running_and_waiting_requests_come_from_the_scheduler_while_requests_are_open() -> None:
+    scheduler = ScriptScheduler(hold=True)
+    scheduler.load = Load(waiting=3, running=2)
+    front = Frontend(scheduler)
+    try:
+        manager = front.server.manager
+        manager.metrics.load = scheduler.load  # as its events would say
+        with httpx.Client(base_url=front.url, timeout=10) as client:
+            with client.stream("POST", "/v1/completions", json={"model": "toy", "prompt": "wait", "stream": True}):
+                scheduler.new.get(timeout=2)
+                now = samples(client.get("/metrics").text)
+                assert now["sglang:num_running_reqs"] == 2 and now["sglang:num_queue_reqs"] == 3
+    finally:
+        front.close()
+        scheduler.close()

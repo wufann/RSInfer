@@ -537,6 +537,25 @@ class RadixLedger:
             print(f"core.state.alloc: prefix cache on (paged only: {items[self.kv_kind]} {self.kv_kind} pages)",
                   file=sys.stderr, flush=True)
 
+    def usage(self) -> dict[str, tuple[int, int, int]]:
+        if not self.ready:
+            return {}
+        pages = states = 0  # what only the tree holds: an unlocked node's pages, a state no request anchors
+        for n in self.tree._nodes():
+            if n.kv_lock == 0:
+                pages += len(n.pages)
+            if n.state is not None and n.state_lock == 0:
+                states += 1
+        kv = self.kv_kind
+        out = {kv: (self.capacity[kv] - len(self.free[kv]) - pages, self.capacity[kv], self.page)}
+        if self.slot_kind is not None:
+            slot = self.slot_kind
+            out[slot] = (self.capacity[slot] - len(self.free[slot]) - states, self.capacity[slot], 0)
+        return out
+
+    def host_hit(self, request: int) -> int:
+        return 0
+
     def flush(self) -> None:
         self.stale = True
         self.matches.clear()

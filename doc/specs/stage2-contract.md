@@ -211,7 +211,7 @@ SGLang v0.4 把调度和执行重叠起来：GPU 在跑第 N 步时，CPU 已经
 | | | `worker.resync@1`（`Resync`） | 持久 batch 被重建了，要一份全量 |
 | | | `worker.failure@1`（`StepFailure`） | 这一步开始执行以后失败了，worker 说不清设备上做了什么：调度器不再给这个 rank 所在的域发步，新请求回错误并报告，不冻结（`engine/core/sched/README.md`；2026-11-09 补进本表） |
 | 前端 → 调度 | `frontend.requests@1` | `frontend.batch@1`（`Requests`） | 新请求（已分词）、中止 |
-| 调度 → 前端 | `sched.tokens@1` | `sched.events@1`（`TokenEvents`） | 这一步各请求的新 token、结束原因，以及这一步跑在哪个身份下 |
+| 调度 → 前端 | `sched.tokens@1` | `sched.events@1`（`TokenEvents`） | 这一步各请求的新 token、结束原因，以及这一步跑在哪个身份下；带默认值的可选字段（2026-12-15，AgentX 的 `/metrics`）：请求被接纳时从前缀缓存拿到的 token 数（`cached`，设备上的和从下层取上来的），以及调度器的负载（`load`，等待和运行的请求数、各状态种类的占用，至多每秒一次） |
 
 四条都走每步记录流：有序、不丢、单生产者、背压。
 
