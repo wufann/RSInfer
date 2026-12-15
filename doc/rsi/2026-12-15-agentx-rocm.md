@@ -1,0 +1,80 @@
+# DS 1017 在 ROCm 上跑 InferenceX AgentX（MI350X，2026-12-15）
+
+依据：`RSInfer_agentx_dev_plan.md`（下称“计划”）的 P0–P4、P8，缺失表 M1–M25 见 `RSInfer_agentx_research.md`。分支：本仓库和 rsinfer-packages 的 `agentx`（从 `rocm-gfx950` 切出）。机器：gbt350-b08（8×MI350X），容器 `rsinfer-rocm`（镜像 `sglang-rocm:v1.0.0-rocm10-mi35x-20261213`）。
+
+## 1. 改了什么
+
+### 1.1 协议（P1：M1、M2、M3、M8 的一半、M15 的一小部分）
+
+`engine/frontend/http`：
+
+- `max_completion_tokens`（AIPerf 默认发这个，旧前端忽略它、按默认 16 个 token 截断）。生效值：`max_completion_tokens`，没有就 `max_tokens`，都没有就 `frontend.default_max_tokens`（16，OpenAI 的默认）。
+- 新配置 `frontend.max_context_len`：prompt 加输出超过它就回 400 并说明原因。`deploy/rsinfer.py serve` 把它和 `frontend.max_tokens` 都设成 `--max-context`（以前输出上限固定 4096，AgentX 的 trace 有更长的输出）。
+- `stream_options.include_usage`：usage 单独一帧（`choices` 为空），在 `[DONE]` 之前；不带这个选项时和以前一样。
+- `content` 是 text part 的数组时拼成字符串，其他 part 回 400。
+- `frontend.response_timeout_s`：`serve` 本来就设成 `--timeout`（3600），没改。
+
+### 1.2 观测（P3：M6、M7、M8）
+
+- 契约 `TokenEvents` 加两个带默认值的字段：`cached`（请求被接纳时从前缀缓存拿到的 token 数：设备上的、从下层取上来的），在这个请求之后的第一份事件里带一次；`load`（等待和运行的请求数，各状态种类被请求占着的条目数和总数），至多每秒一次。
+- 账本加两个可选调用（`core.contracts.ledger.LedgerUsage`）：`usage()`，只被前缀缓存持有的条目算空闲（和 SGLang 的 `token_usage` 一样）；`host_hit(request)`，HiCache 恢复给这个请求带上来的 token 数。
+- 前端 `GET /metrics`，名字和 SGLang 一样，InferenceMINI 的 `backends/sglang.py` 直接能用：`sglang:prompt_tokens`、`generation_tokens`、`cached_tokens{cache_source=device|host}`、`num_requests`、`num_running_reqs`、`num_queue_reqs`、`token_usage`、`max_total_num_tokens`、TTFT 和 E2E 直方图；另外 `rsinfer:state_used`、`rsinfer:state_items`（按种类），`rsinfer:engine_info{identity}`。identity 只放在 `engine_info` 上：放在每个序列的标签上，热改以后计数器会换一个序列从头算，抓取方算增量就错了。
+- usage 加 `prompt_tokens_details.cached_tokens`。
+- 计数器的 `HELP`、`TYPE` 行要写 `x_total`（prometheus_client 自己就这么写）。写成 `x` 的话，AIPerf 用的 text 解析器会把样本 `x_total` 当成一个无类型的指标，InferenceMINI 按 `x` 找不到（第一次跑 c4 时 GPU 命中率为空就是这个原因）。
+
+### 1.3 chat 模板（P4 的输入端：M15、M16）
+
+请求接受 `tools`、`tool_choice`、`chat_template_kwargs`；消息接受 `role: tool` 和 `tool_calls`、`tool_call_id`、`name`、`reasoning_content`，原样交给 chat 模板。`tool_choice: none` 时不给模板 tools，指定了函数名时只给那一个（照 SGLang 的 `serving_chat`）。输出端的 tool call 解析、reasoning 解析没做。`Tokenizer.chat` 多了 `tools`、`template_kwargs` 两个参数，`Message` 多了 `extra`。
+
+### 1.4 跑测脚本（P0、P8）
+
+在 agent-work 的 `framework/RSInfer/agentx/`，同步到 b08 的 `/workspace/scripts/agentx`：
+
+- `agentx_point.sh`：一个点。停掉在跑的引擎、等 GPU 空 → 冷启动 → 等就绪（`/v1/models`，再一次 chat）→ 记 identity（`rsinfer:engine_info`）→ `python -m infx.bench agentic`（下载、`agentx profile`、汇总、10% 失败率校验、要求 `sglang:` 前缀的指标）→ 再记 identity，前后不同这个点作废 → 停引擎。`ENGINE=sglang` 时按 InferenceMINI 的 `dsv41flash-fp4-mi355x-sglang-agentic` recipe 起 SGLang（TP，按并发取那张表里的参数，默认不开 DSpark）。
+- `sweep.sh`：一串点依次跑。
+- `agentx_eval.sh CANDIDATE.json dev|eval`：dev 是种子 123、FAST、256K 语料，eval 是种子 42、3600 s、全量语料；评测期间有锁文件，记录包工作区的摘要，前后不同判无效；最后调 `score.py`。
+- `score.py`：每个点的 output tok/s/GPU 和 P90 E2E 归一化交互性；标量分是固定并发集合上、交互性达标的点的吞吐几何平均（给了参照就除以参照的）。
+- `check_prefix.py`：长前缀上的 greedy 请求各发两次，比较输出，检查第二次有缓存命中。
+
+## 2. 跑起来以后发现的问题
+
+| 问题 | 原因 | 修复 |
+|---|---|---|
+| 带温度的请求全部失败：`Inplace update to inference tensor outside InferenceMode` | `kernels-reference` 的采样 `logits.float().div_(...)`：DS 1017 的 logits 已经是 fp32，`.float()` 原样返回，`div_` 改了调用方在 inference mode 下建的张量。以前的测试都是 greedy，没走到这里 | `kernels-reference` 0.1.3：除法不原地做（还顺带不再改调用方的 logits） |
+| 128K 的 prompt 在 prefill 里 OOM（想要 6 GiB），之后引擎停止服务 | `kernels-rocm` 的 prefill indexer：一块 8192 个 query 对一行全部 latent 的分数 `[8192, 32K]` fp32 一次排序，加上排序的拷贝。状态池占了 87.6 GiB 后剩的不够 | `kernels-rocm` 0.1.1：query 分块，每块至多 2^26 个分数；块大小取平均（少于 64 个 query 时打分走另一个 kernel）。三种模式、1 到 12 块，结果和一次做完逐位相同 |
+| worker 的失败只有一行消息，看不出在哪 | | `core.worker` 把失败步的 traceback 写进 worker 日志 |
+| AIPerf 读不到 trace：HF API 对匿名请求回 429 | `datasets.load_dataset` 要先问 hub 的 API；`HF_HUB_OFFLINE=1` 时它又不认 hub 缓存里的快照 | `agentx_point.sh` 把两个语料的快照软链到工作目录下的 `semianalysisai/<名字>`，`datasets` 先找本地目录，再设 `HF_HUB_OFFLINE=1` |
+| SGLang 起不来 | SGLang 1.0 去掉了 `--monokernel-backend amd`，换成 `--enable-amd-monokernel`（recipe 是给 v0.5.22 写的） | 脚本里换掉 |
+
+## 3. 正确性（T2.1、T2.2）
+
+`check_prefix.py`，flydsl 后端，DP4+EP4，`--max-context 262144`，radix 开，token budget 8192：
+
+| 文档长度（token） | 第一次 / 第二次的缓存命中 | 第一次 / 第二次耗时 | 两次输出一样 |
+|---|---|---|---|
+| 2,103 | 0 → 2,048 | 5.4 → 1.4 s | 否（第 12 个 token 左右分叉） |
+| 2,103（另一个问题，文档已缓存） | 2,048 → 2,048 | 1.4 → 1.4 s | 是 |
+| 31,431 | 0 → 31,360 | 4.4 → 1.4 s | 否（同上） |
+| 128,505 | 0 → 128,384 | 18.0 → 3.7 s | 否 |
+| 257,945 | 0 → 257,920 | 38.8 → 1.9 s | 否 |
+
+- 长上下文能跑：258K 的 prompt 冷 prefill 38.8 s，命中以后 TTFT 2 s 以内。
+- 缓存命中的长度相同时，两次输出逐 token 一样；冷 prefill 和命中前缀之间，输出在十几个 token 以后分叉，分叉以前一样，分叉处是近似平局的词（“provided”/“gives”），两边的内容都通顺。这是 prefill 的切法不同（一次 2103 个 token，还是缓存 2048 加 55 个）带来的数值差：dense GEMM 按行数选 tile，MoE 按收到的行数选 tile，各 kernel 的规约顺序都随行数变。计划里 T2.1“冷 prefill 和命中前缀逐 token 一致”的验收条件，在没有 batch 不变 kernel 的后端上做不到；改成：命中长度相同的请求逐 token 一致（满足），以及和关掉 radix、按同样边界切块的冷 prefill 比较（待做）。
+
+## 4. AgentX（T2.5，FAST 模式，256K 语料）
+
+RSInfer：flydsl 后端，GPU 0–3，DP4+EP4，radix 开，`--max-context 262144`，`--max-rows 16`，token budget 8192。SGLang：recipe 的 TP2（GPU 0–1），不开 DSpark。
+
+| 引擎 | 并发 | 成功 / 总数 | output tok/s/GPU | P90 E2E 归一化交互性 | P50 TTFT（s） | GPU 命中率（服务端 / 理论） |
+|---|---|---|---|---|---|---|
+| RSInfer | 4 | 182 / 189（7 个是 warmup） | 23.3 | 19.9 | 1.31 | 约 0.90 / 0.936 |
+
+- 失败 0，`osl_mismatch_count` 0：每个请求的输出长度都等于 trace 要求的（AIPerf 按场景要求发 `ignore_eos`）。
+- KV 页的用量不到 1%，SWA 槽也远没用满：c4 时状态池不是约束。
+
+## 5. 还没做的
+
+- T2.1 的切块对照；T2.2 的 512K、1M（要 `--max-context 1048576`，graph 和持久 batch 的代价没量）。
+- T2.3、T2.4：`max_context_len` 对 decode TPOT 的影响，槽池压力的 PROBE。
+- P4 的输出端（reasoning、tool call 解析）、token 级对照、GSM8K。
+- P5–P7。

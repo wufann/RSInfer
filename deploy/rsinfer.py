@@ -913,6 +913,17 @@ def cmd_status(args: argparse.Namespace) -> int:
 # ------------------------------------------------------------------ control, sleep, wake
 
 
+def frozen(run: Path) -> str:
+    """Why no change may be applied to the engine in ``run`` now, or ``""``: a ``frozen`` file there (an
+    evaluation of this engine as it is runs; doc/rsi/2026-12-15-agentx-rocm.md). It stops this client
+    only: the evaluation also checks the engine's identity before and after."""
+    lock = run / "frozen"
+    if not lock.is_file():
+        return ""
+    return (f"the engine in {run} is frozen: {lock.read_text().strip() or 'an evaluation runs'}. No change is "
+            f"applied until {lock} is removed.")
+
+
 def control_argv(args: argparse.Namespace) -> list[str]:
     return ["--control", args.control or control_address(args.run.resolve())]
 
@@ -976,6 +987,9 @@ def cmd_control(args: argparse.Namespace) -> int:
     if rest and rest[0] == "--":
         rest = rest[1:]
     run = args.run.resolve()
+    if rest[:1] == ["apply"] and "--dry-run" not in rest and (why := frozen(run)):
+        print(why, file=sys.stderr)
+        return 2
     # An engine named by its address alone has no run directory to tell its topology by.
     added, carried, commits = (None, None, False) if args.control else changed_topology(run, rest)
     try:
@@ -996,6 +1010,9 @@ def cmd_sleep(args: argparse.Namespace, asleep: bool) -> int:
     from the checkpoint again."""
     from core.control.client import main as client
 
+    if why := frozen(args.run.resolve()):
+        print(why, file=sys.stderr)
+        return 2
     busy = ["--force"] if getattr(args, "force", False) else \
         ["--wait-empty", str(args.wait_empty)] if getattr(args, "wait_empty", None) is not None else []
     return client([*control_argv(args), "apply", "--config", json.dumps({"holder.sleep": asleep}),
