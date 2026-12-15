@@ -12,3 +12,4 @@ services = ["frontend.tokenizer@1"]
 "frontend.tokenizer_path" = { type = "str", default = "", binding = "startup", doc = "Local HF tokenizer directory; install the frontend extra." }
 "frontend.add_bos" = { type = "bool", default = false, binding = "startup", doc = "Prepend the tokenizer's BOS token to encoded prompts when the tokenizer does not add it automatically." }
 "frontend.chat_template_kwargs" = { type = "dict", default = {}, binding = "startup", doc = "Optional keyword arguments forwarded to the tokenizer's apply_chat_template call." }
+"frontend.tokenize_cache_tokens" = { type = "int", default = 16777216, binding = "startup", doc = "Token ids of recent prompts kept so that a prompt starting as one of them (an agent conversation's next turn) encodes only the rest; 0: none." }

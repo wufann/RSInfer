@@ -79,3 +79,23 @@ def test_a_request_s_tools_messages_and_arguments_go_to_the_template(tmp_path: P
     assert tok.chat([Message("user", "w5")]) == plain("w5  w2")
     tools = [{"type": "function", "function": {"name": "w3"}}]
     assert tok.chat([Message("tool", "w5", {"tool_call_id": "w4"})], tools, {"mode": "short"}) == plain("w3 w5 w4 w1")
+
+
+def test_a_prompt_that_starts_as_a_recent_one_encodes_only_the_rest(tmp_path: Path) -> None:
+    """The next turn of a conversation: the history again up to a special token, then more. The ids are
+    those of a whole encode; the cache holds at most its budget."""
+    path = str(save_tokenizer(tmp_path / "tok", 64))
+    plain, cached = HFTokenizer(path), HFTokenizer(path, cache_tokens=10_000)
+    assert plain.cache is None and cached.cache is not None
+    history: list[Message] = [Message("system", "w1 w2")]
+    for turn in range(6):
+        history.append(Message("user", " ".join(f"w{5 + (turn * 7 + k) % 50}" for k in range(3 + turn))))
+        assert cached.chat(history) == plain.chat(history)
+        history.append(Message("assistant", f"w{turn + 3} w9"))
+    assert cached.cache.hits == 5 and cached.cache.misses == 1
+    assert cached.encode("w3 w4") == plain.encode("w3 w4")  # nothing cached starts it
+    other = [Message("system", "w1 w2"), Message("user", "w7")]
+    assert cached.chat(other) == plain.chat(other)  # shares the system message: a hit there
+    small = HFTokenizer(path, cache_tokens=8)
+    long = [Message("user", " ".join(["w5"] * 20))]
+    assert small.chat(long) == plain.chat(long) and small.cache is not None and not small.cache.entries
