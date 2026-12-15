@@ -24,6 +24,7 @@ from __future__ import annotations
 import gc
 import sys
 import time
+import traceback
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -188,6 +189,7 @@ class WorkerLoop:
         self.failures += 1
         reason = f"{type(error).__name__}: {error}"
         self._note(f"step {taken.epoch} failed: {reason}")
+        traceback.print_exception(error, file=sys.stderr)  # where: the answer carries only the message
         taken.step = None
         taken.answer = self._record(taken.epoch, (StepFailure.SECTION, StepFailure(reason)))
 
