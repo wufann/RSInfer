@@ -499,7 +499,8 @@ def test_running_and_waiting_requests_come_from_the_scheduler_while_requests_are
 
 def test_tool_messages_tools_and_template_arguments_reach_the_chat_template(serving: tuple[str, ScriptScheduler]) -> None:
     url, scheduler = serving
-    call = {"id": "c1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}
+    function: dict[str, Any] = {"name": "ls", "arguments": "{}"}
+    call = {"id": "c1", "type": "function", "function": function}
     tools = [{"type": "function", "function": {"name": "ls"}}, {"type": "function", "function": {"name": "cat"}}]
     messages = [{"role": "user", "content": "list"},
                 {"role": "assistant", "content": None, "tool_calls": [call], "reasoning_content": "use ls"},
@@ -513,7 +514,8 @@ def test_tool_messages_tools_and_template_arguments_reach_the_chat_template(serv
 
     rendered = prompt(tools=tools, chat_template_kwargs={"thinking_mode": "chat"})
     assert rendered.startswith(f"tools: {json.dumps(tools, sort_keys=True)}\nkwargs: {{\"thinking_mode\": \"chat\"}}\n")
-    assert f"assistant:  {json.dumps({'reasoning_content': 'use ls', 'tool_calls': [call]}, sort_keys=True)}\n" in rendered
+    parsed = {**call, "function": {**function, "arguments": {}}}  # the template takes an object
+    assert f"assistant:  {json.dumps({'reasoning_content': 'use ls', 'tool_calls': [parsed]}, sort_keys=True)}\n" in rendered
     assert 'tool: a.txt {"tool_call_id": "c1"}\n' in rendered
     assert prompt(tools=tools, tool_choice="none").startswith("user: list\n")
     named = prompt(tools=tools, tool_choice={"type": "function", "function": {"name": "cat"}})

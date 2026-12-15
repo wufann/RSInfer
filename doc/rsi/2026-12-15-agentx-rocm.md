@@ -24,15 +24,22 @@
 
 ### 1.3 chat 模板（P4 的输入端：M15、M16）
 
-请求接受 `tools`、`tool_choice`、`chat_template_kwargs`；消息接受 `role: tool` 和 `tool_calls`、`tool_call_id`、`name`、`reasoning_content`，原样交给 chat 模板。`tool_choice: none` 时不给模板 tools，指定了函数名时只给那一个（照 SGLang 的 `serving_chat`）。输出端的 tool call 解析、reasoning 解析没做。`Tokenizer.chat` 多了 `tools`、`template_kwargs` 两个参数，`Message` 多了 `extra`。
+请求接受 `tools`、`tool_choice`、`chat_template_kwargs`；消息接受 `role: tool` 和 `tool_calls`、`tool_call_id`、`name`、`reasoning_content`，原样交给 chat 模板。`tool_choice: none` 时不给模板 tools，指定了函数名时只给那一个（照 SGLang 的 `serving_chat`）。`Tokenizer.chat` 多了 `tools`、`template_kwargs` 两个参数，`Message` 多了 `extra`。
 
-### 1.4 跑测脚本（P0、P8）
+输出端：`frontend.reasoning_parser = "think"`（默认关）时，chat 回答里 `</think>` 之前的文字放进 `reasoning_content`（流式的 delta 和非流式的 message 都是）；prompt 以 `<think>` 结尾（模板打开了 thinking）或回答以它开头时从 reasoning 开始；可能是标签开头的片段等下一片。请求带 `separate_reasoning: false` 时不拆（SGLang 的参数）。tool call 的解析没做。
+
+### 1.4 性能相关的两个功能（P6 的 T6.1、T6.2）
+
+- 前端分词的前缀缓存（`frontend.tokenize_cache_tokens`，默认 16M 个 id）。agent 的下一轮会把整个历史重新渲染一遍再分词：DS 1017 的分词器每个 token 约 1.7 µs，258K 的 prompt 要 0.5 s，c4 时 P50 的 57K prompt 约 0.1 s，是 P50 TTFT 的 7%。分词器先按 added token 切开文本，所以一个 added token 之前的 id 和后面接什么无关：每个 prompt 记下它最后 4 个 added token 处的前缀（按长度和 hash 查），新 prompt 在它的最后 16 个 added token 处查，命中就只分后面的部分。DS 1017 的分词器上，4 个对话各 12 轮（最长 16 万 token，带 tool call、tool 结果、非 ASCII 文字），结果和整段分词逐个相同，时间 8.8 → 1.5 s。
+- 新包 `policy-lpm` 0.1.0：等待的请求按前缀缓存命中的长度从长到短排（`Candidate.planned` 就是它要去的那个域的命中长度），同样长按到达顺序，照 SGLang 的 `lpm`（不防饿死）。和 `policy-fcfs` 二选一，换包是 sched 里一个单元的热改。官方 recipe 在 c≤8 用 lpm。
+
+### 1.5 跑测脚本（P0、P8）
 
 在 agent-work 的 `framework/RSInfer/agentx/`，同步到 b08 的 `/workspace/scripts/agentx`：
 
 - `agentx_point.sh`：一个点。停掉在跑的引擎、等 GPU 空 → 冷启动 → 等就绪（`/v1/models`，再一次 chat）→ 记 identity（`rsinfer:engine_info`）→ `python -m infx.bench agentic`（下载、`agentx profile`、汇总、10% 失败率校验、要求 `sglang:` 前缀的指标）→ 再记 identity，前后不同这个点作废 → 停引擎。`ENGINE=sglang` 时按 InferenceMINI 的 `dsv41flash-fp4-mi355x-sglang-agentic` recipe 起 SGLang（TP，按并发取那张表里的参数，默认不开 DSpark）。
 - `sweep.sh`：一串点依次跑。
-- `agentx_eval.sh CANDIDATE.json dev|eval`：dev 是种子 123、FAST、256K 语料，eval 是种子 42、3600 s、全量语料；评测期间有锁文件，记录包工作区的摘要，前后不同判无效；最后调 `score.py`。
+- `agentx_eval.sh CANDIDATE.json dev|eval`：dev 是种子 123、FAST、256K 语料，eval 是种子 42、3600 s、全量语料；每个点的引擎就绪后在 run 目录里写 `frozen`，`deploy/rsinfer.py` 的 `control apply`（`--dry-run` 除外）、`sleep`、`wake` 见到它就拒绝；另外记录包工作区的摘要，前后不同判无效；最后调 `score.py`。
 - `score.py`：每个点的 output tok/s/GPU 和 P90 E2E 归一化交互性；标量分是固定并发集合上、交互性达标的点的吞吐几何平均（给了参照就除以参照的）。
 - `check_prefix.py`：长前缀上的 greedy 请求各发两次，比较输出，检查第二次有缓存命中。
 
@@ -76,5 +83,6 @@ RSInfer：flydsl 后端，GPU 0–3，DP4+EP4，radix 开，`--max-context 26214
 
 - T2.1 的切块对照；T2.2 的 512K、1M（要 `--max-context 1048576`，graph 和持久 batch 的代价没量）。
 - T2.3、T2.4：`max_context_len` 对 decode TPOT 的影响，槽池压力的 PROBE。
-- P4 的输出端（reasoning、tool call 解析）、token 级对照、GSM8K。
+- P4：tool call 的输出解析、和 SGLang 的 token 级对照、GSM8K。
+- `policy-lpm` 和分词缓存在 AgentX 上的 A/B。
 - P5–P7。

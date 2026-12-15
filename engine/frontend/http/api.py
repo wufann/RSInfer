@@ -20,7 +20,7 @@ import time
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any
 
 import anyio
 from fastapi import FastAPI, HTTPException, Request
@@ -48,8 +48,20 @@ class ContentPart(BaseModel):
     text: str | None = None
 
 
+def _arguments_parsed(call: dict[str, Any]) -> dict[str, Any]:
+    function = call.get("function")
+    if not isinstance(function, dict) or not isinstance(function.get("arguments"), str):
+        return call
+    try:
+        arguments = json.loads(function["arguments"])
+    except ValueError:
+        return call
+    return {**call, "function": {**function, "arguments": arguments}} if isinstance(arguments, dict) else call
+
+
 class ChatMessage(BaseModel):
-    role: Literal["system", "user", "assistant", "tool"]
+    role: str
+    """system, user, assistant, tool, or another role the chat template knows."""
     content: str | list[ContentPart] | None = None
     tool_calls: list[dict[str, Any]] | None = None
     tool_call_id: str | None = None
@@ -59,8 +71,11 @@ class ChatMessage(BaseModel):
     thinking it keeps); parsing tool calls out of the output is not done here."""
 
     def extra(self) -> dict[str, Any]:
-        return {k: v for k in ("tool_calls", "tool_call_id", "name", "reasoning_content")
-                if (v := getattr(self, k)) is not None}
+        out = {k: v for k in ("tool_calls", "tool_call_id", "name", "reasoning_content")
+               if (v := getattr(self, k)) is not None}
+        if self.tool_calls:  # the wire's JSON string of arguments, the object chat templates take (SGLang's)
+            out["tool_calls"] = [_arguments_parsed(c) for c in self.tool_calls]
+        return out
 
     def text(self) -> str:
         """The content as one string: text parts are joined; other parts are refused."""
