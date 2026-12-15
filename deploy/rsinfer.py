@@ -397,6 +397,8 @@ def plan(args: argparse.Namespace) -> tuple[Path, Path, dict[str, float], types.
         "frontend.tokenizer_path": str((args.tokenizer or model).resolve()), "frontend.model_path": str(model),
         "frontend.http_bind": args.host, "frontend.http_port": args.port, "frontend.scheduler": SCHED,
         "frontend.response_timeout_s": float(args.timeout),
+        # A request may ask for as many output tokens as a row holds, less its prompt.
+        "frontend.max_tokens": args.max_context, "frontend.max_context_len": args.max_context,
         # scheduler host
         "sched.workers": [worker(rank) for rank in range(ranks)], "sched.domains": ranks,
         "sched.frontend_host": HOST, "sched.max_batch": args.max_rows,

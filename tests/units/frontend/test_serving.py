@@ -361,3 +361,78 @@ def test_incremental_decoder_preserves_unicode_and_partial_stop_at_finish() -> N
     assert decoder.push(list(b"aE")).text == "a"
     assert decoder.push(list(b"NDignored")).stopped
     assert decoder.push(list(b"late")).text == ""
+
+
+def test_max_completion_tokens_wins_over_max_tokens_and_a_default_applies(serving: tuple[str, ScriptScheduler]) -> None:
+    url, scheduler = serving
+    scheduler.text = "a" * 40
+    with httpx.Client(base_url=url, timeout=10) as client:
+        for body, length in [({"max_completion_tokens": 3}, 3), ({"max_tokens": 5}, 5),
+                             ({"max_completion_tokens": 4, "max_tokens": 9}, 4), ({}, 16)]:
+            response = client.post("/v1/completions", json={"model": "toy", "prompt": "x", **body})
+            assert response.status_code == 200, response.text
+            assert response.json()["usage"]["completion_tokens"] == length
+            assert scheduler.new.get(timeout=2).max_tokens == length
+        assert client.post("/v1/completions", json={"model": "toy", "prompt": "x",
+                                                     "max_completion_tokens": 0}).status_code == 422
+
+
+def test_a_request_beyond_the_context_is_refused_with_the_reason() -> None:
+    scheduler = ScriptScheduler()
+    front = Frontend(scheduler, config={"frontend.max_tokens": 0, "frontend.max_context_len": 64})
+    try:
+        with httpx.Client(base_url=front.url, timeout=10) as client:
+            body = {"model": "toy", "prompt": "x" * 10}
+            assert client.post("/v1/completions", json={**body, "max_completion_tokens": 54}).status_code == 200
+            response = client.post("/v1/completions", json={**body, "max_completion_tokens": 55})
+            assert response.status_code == 400
+            assert response.json()["error"]["message"] == ("10 prompt tokens plus at most 55 output tokens exceed "
+                                                          "the context of 64 tokens")
+    finally:
+        front.close()
+        scheduler.close()
+
+
+@pytest.mark.parametrize("chat", [True, False])
+def test_include_usage_sends_the_usage_in_a_frame_of_its_own_before_done(
+    serving: tuple[str, ScriptScheduler], chat: bool,
+) -> None:
+    url, scheduler = serving
+    scheduler.text = "abc"
+    path, body = (("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]}) if chat
+                  else ("/v1/completions", {"prompt": "hi"}))
+    with httpx.Client(base_url=url, timeout=10) as client:
+        for include in (True, False):
+            with client.stream("POST", path, json={"model": "toy", "stream": True, "max_completion_tokens": 8,
+                                                   "stream_options": {"include_usage": include}, **body}) as stream:
+                frames = [line[6:] for line in stream.iter_lines() if line.startswith("data: ")]
+            assert frames[-1] == "[DONE]"
+            chunks = [json.loads(frame) for frame in frames[:-1]]
+            usage = {"prompt_tokens": len(scheduler.new.get(timeout=2).prompt), "completion_tokens": 4,
+                     "total_tokens": 0}
+            usage["total_tokens"] = usage["prompt_tokens"] + 4
+            if include:
+                assert chunks[-1]["choices"] == [] and chunks[-1]["usage"] == usage
+                assert chunks[-1]["id"] == chunks[0]["id"] and chunks[-1]["object"] == chunks[0]["object"]
+                assert chunks[-2]["choices"][0]["finish_reason"] == "stop" and "usage" not in chunks[-2]
+                assert all("usage" not in chunk for chunk in chunks[:-1])
+            else:
+                assert chunks[-1]["choices"][0]["finish_reason"] == "stop" and chunks[-1]["usage"] == usage
+
+
+def test_content_given_as_text_parts_is_joined(serving: tuple[str, ScriptScheduler]) -> None:
+    url, scheduler = serving
+    with httpx.Client(base_url=url, timeout=10) as client:
+        parts = [{"type": "text", "text": "hel"}, {"type": "text", "text": "lo"}]
+        messages = [{"role": "system", "content": [{"type": "text", "text": "be brief"}]},
+                    {"role": "user", "content": parts}, {"role": "assistant", "content": None},
+                    {"role": "user", "content": "again"}]
+        response = client.post("/v1/chat/completions", json={"model": "toy", "messages": messages,
+                                                             "tools": [], "unknown_field": 1})
+        assert response.status_code == 200, response.text
+        prompt = bytes(int(t) for t in scheduler.new.get(timeout=2).prompt.values()).decode()
+        assert prompt == "system: be brief\nuser: hello\nassistant: \nuser: again\nassistant: "
+        image = [{"type": "image_url", "image_url": {"url": "data:"}}]
+        response = client.post("/v1/chat/completions", json={"model": "toy",
+                                                             "messages": [{"role": "user", "content": image}]})
+        assert response.status_code == 400 and "text content parts" in response.json()["error"]["message"]

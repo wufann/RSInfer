@@ -200,7 +200,8 @@ class Frontend:
     """The real frontend units in a unit runtime, with the host services they use."""
 
     def __init__(self, scheduler: ScriptScheduler | None = None, *, supervisor: FakeSupervisor | None = None,
-                 response_timeout_s: float = 120.0, io_timeout_s: float = 2.0, paused: bool = False) -> None:
+                 response_timeout_s: float = 120.0, io_timeout_s: float = 2.0, paused: bool = False,
+                 config: dict[str, Any] | None = None) -> None:
         units = [spec("frontend.tokenizer", "tests.units.frontend.support:TokenizerUnit",
                       provides=["frontend.tokenizer@1"], process=["frontend"]),
                  *(UnitSpec(load_manifest(ENGINE / f"frontend/{name}/unit.toml").unwrap())
@@ -208,6 +209,7 @@ class Frontend:
         overrides: dict[str, Any] = {"frontend.model": "toy", "frontend.http_bind": BIND, "frontend.http_port": 0,
                                      "frontend.response_timeout_s": response_timeout_s,
                                      "frontend.io_timeout_s": io_timeout_s, "frontend.shutdown_timeout_s": 5.0}
+        overrides.update(config or {})
         if supervisor is None:
             assert scheduler is not None and scheduler.address is not None
             overrides["frontend.requests_address"] = msgspec.to_builtins(scheduler.address)

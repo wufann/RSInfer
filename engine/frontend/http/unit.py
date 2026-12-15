@@ -75,6 +75,8 @@ class Unit:
                               tun=IpcTunables(rpc_timeout_s=io, close_timeout_s=io))
         manager = FrontendManager(config["frontend.model"], tokenizer, detok, channel,
                                   lambda: str(control.identity), max_tokens=config["frontend.max_tokens"],
+                                  default_max_tokens=config["frontend.default_max_tokens"],
+                                  max_context_len=config["frontend.max_context_len"],
                                   max_requests=config["frontend.max_requests"],
                                   response_timeout_s=config["frontend.response_timeout_s"],
                                   paused=lambda: bool(getattr(control, "paused", False)))

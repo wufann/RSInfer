@@ -41,21 +41,42 @@ HINT = ("A change applies to an empty engine. Run the same apply with --wait-emp
         "an error and apply.")
 
 
+class ContentPart(BaseModel):
+    type: str
+    text: str | None = None
+
+
 class ChatMessage(BaseModel):
     role: Literal["system", "user", "assistant"]
-    content: str
+    content: str | list[ContentPart] | None = None
+
+    def text(self) -> str:
+        """The content as one string: text parts are joined; other parts are refused."""
+        if self.content is None or isinstance(self.content, str):
+            return self.content or ""
+        if any(part.type != "text" or part.text is None for part in self.content):
+            raise HTTPException(400, "only text content parts are supported")
+        return "".join(part.text or "" for part in self.content)
+
+
+class StreamOptions(BaseModel):
+    include_usage: bool = False
+    """The usage comes in a frame of its own, with no choices, before ``[DONE]`` (OpenAI's)."""
 
 
 class OpenAICompletionRequest(BaseModel):
     model: str
     prompt: str | None = None
     messages: list[ChatMessage] | None = None
-    max_tokens: int = Field(default=16, ge=1)
+    max_tokens: int | None = Field(default=None, ge=1)
+    max_completion_tokens: int | None = Field(default=None, ge=1)
+    """OpenAI's newer name for ``max_tokens``; it wins when both are given."""
     temperature: float = Field(default=1.0, ge=0, allow_inf_nan=False)
     top_k: int = Field(default=-1, ge=-1, lt=2**31)
     top_p: float = Field(default=1.0, gt=0, le=1, allow_inf_nan=False)
     n: int = 1
     stream: bool = False
+    stream_options: StreamOptions | None = None
     stop: str | list[str] = Field(default_factory=list)
     presence_penalty: float = 0.0
     frequency_penalty: float = 0.0
@@ -90,11 +111,13 @@ class RequestState:
 
 class FrontendManager:
     def __init__(self, model: str, tokenizer: Tokenizer, detokenizer: Detokenizer, channel: Channel,
-                 identity: Callable[[], str], *, max_tokens: int = 4096, max_requests: int = 1024,
-                 response_timeout_s: float = 120.0, paused: Callable[[], bool] = lambda: False) -> None:
+                 identity: Callable[[], str], *, max_tokens: int = 4096, default_max_tokens: int = 16,
+                 max_context_len: int = 0, max_requests: int = 1024, response_timeout_s: float = 120.0,
+                 paused: Callable[[], bool] = lambda: False) -> None:
         self.model, self.tokenizer, self.detokenizer, self.channel = model, tokenizer, detokenizer, channel
         self._model_json = json.dumps(model, ensure_ascii=False)
         self.identity, self.max_tokens, self.max_requests = identity, max_tokens, max_requests
+        self.default_max_tokens, self.max_context_len = default_max_tokens, max_context_len
         self.response_timeout_s = response_timeout_s
         self.uid_counter = secrets.randbits(30) << 32
         self.ack_map: dict[int, list[UserReply]] = {}
@@ -244,7 +267,8 @@ class FrontendManager:
             raise HTTPException(404, "unknown model")
         if request.n != 1 or request.presence_penalty or request.frequency_penalty:
             raise HTTPException(400, "this frontend supports n=1 and zero repetition penalties")
-        if request.max_tokens > self.max_tokens or request.top_k < -1:
+        limit = self.limit(request)
+        if (self.max_tokens and limit > self.max_tokens) or request.top_k < -1:
             raise HTTPException(400, "generation limit or top_k is out of range")
         stops = [request.stop] if isinstance(request.stop, str) else request.stop
         if any(not s for s in stops):
@@ -252,14 +276,17 @@ class FrontendManager:
         if chat:
             if not request.messages:
                 raise HTTPException(400, "messages must not be empty")
-            prompt = await asyncio.to_thread(self.tokenizer.chat,
-                                            [Message(m.role, m.content) for m in request.messages])
+            messages = [Message(m.role, m.text()) for m in request.messages]
+            prompt = await asyncio.to_thread(self.tokenizer.chat, messages)
         else:
             if request.prompt is None:
                 raise HTTPException(400, "prompt is required")
             prompt = await asyncio.to_thread(self.tokenizer.encode, request.prompt)
         if not prompt:
             raise HTTPException(400, "tokenized prompt must not be empty")
+        if self.max_context_len and len(prompt) + limit > self.max_context_len:
+            raise HTTPException(400, f"{len(prompt)} prompt tokens plus at most {limit} output tokens exceed "
+                                     f"the context of {self.max_context_len} tokens")
         if len(self.states) >= self.max_requests:
             raise HTTPException(503, "frontend request capacity reached")
         uid = self.uid_counter
@@ -269,7 +296,7 @@ class FrontendManager:
         self.states[uid] = RequestState(self.detokenizer.open(stops), len(prompt), identity, identities=[identity])
         new = NewRequest(uid, Column.of("i64", prompt),
                          SamplingParams(request.temperature, request.top_p, request.top_k, request.seed),
-                         request.max_tokens, [] if request.ignore_eos else list(self.tokenizer.stop_token_ids))
+                         limit, [] if request.ignore_eos else list(self.tokenizer.stop_token_ids))
         try:
             sent = await self.channel.send(Requests(new=[new]))
         except asyncio.CancelledError:
@@ -287,6 +314,13 @@ class FrontendManager:
         if sent < self.incarnation:  # it went to an instance already known replaced
             self._lost(uid, state)
         return uid
+
+    def limit(self, request: OpenAICompletionRequest) -> int:
+        """Output tokens at most: ``max_completion_tokens``, else ``max_tokens``, else the default."""
+        for value in (request.max_completion_tokens, request.max_tokens):
+            if value is not None:
+                return value
+        return self.default_max_tokens
 
     async def wait_for_ack(self, uid: int) -> AsyncGenerator[UserReply]:
         event = self.event_map[uid]
@@ -331,7 +365,9 @@ class FrontendManager:
         return dict(prompt_tokens=state.prompt_tokens, completion_tokens=state.completion_tokens,
                     total_tokens=state.prompt_tokens + state.completion_tokens)
 
-    async def stream_completions(self, uid: int, chat: bool) -> AsyncGenerator[bytes]:
+    async def stream_completions(self, uid: int, chat: bool, usage: bool = False) -> AsyncGenerator[bytes]:
+        """SSE frames. The usage comes in the last frame with choices, or with ``usage``
+        (``stream_options.include_usage``) in a frame of its own, with no choices, before ``[DONE]``."""
         first_chunk = True
         cmpl_prefix = f'data: {{"id": "cmpl-{uid}", "object": "text_completion", "created": '
         chat_prefix = f'data: {{"id": "chatcmpl-{uid}", "object": "chat.completion.chunk", "created": '
@@ -368,9 +404,13 @@ class FrontendManager:
                     "created": self._now_sec, "model": self.model, "choices": [choice],
                 }
                 if ack.finished:
-                    chunk.update(usage=self.usage(uid), engine_finish_reason=ack.reason,
-                                 engine_identities=self.states[uid].identities)
+                    chunk.update(engine_finish_reason=ack.reason, engine_identities=self.states[uid].identities)
+                    if not usage:
+                        chunk["usage"] = self.usage(uid)
                 yield self.sse(chunk)
+                if ack.finished and usage:
+                    yield self.sse({key: chunk[key] for key in ("id", "object", "created", "model")}
+                                   | {"choices": [], "usage": self.usage(uid)})
             yield b"data: [DONE]\n\n"
         finally:
             try:
@@ -420,7 +460,8 @@ def create_app(manager: FrontendManager) -> FastAPI:
         uid = await manager.submit(req, chat=chat)
         headers = {"x-engine-identity": manager.states[uid].identity, "x-request-id": str(uid)}
         if req.stream:
-            return StreamingResponse(manager.stream_completions(uid, chat), media_type="text/event-stream",
+            usage = req.stream_options is not None and req.stream_options.include_usage
+            return StreamingResponse(manager.stream_completions(uid, chat, usage), media_type="text/event-stream",
                                      headers=headers)
 
         async def collect() -> tuple[str, UserReply]:

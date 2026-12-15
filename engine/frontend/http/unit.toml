@@ -19,7 +19,9 @@ actions = ["drain"]  # the engine's gate for changes (doc/specs/empty-apply.md)
 "frontend.http_port" = { type = "int", default = 8000, binding = "startup" }
 "frontend.requests_address" = { type = "dict", default = {}, binding = "startup", doc = "Scheduler request StreamAddress: host, shm or tcp." }
 "frontend.scheduler" = { type = "dict", default = {}, binding = "startup", doc = "Scheduler ProcId, looked up through the supervisor (again when it is replaced) unless requests_address is set." }
-"frontend.max_tokens" = { type = "int", default = 4096, binding = "startup" }
+"frontend.max_tokens" = { type = "int", default = 4096, binding = "startup", doc = "Output tokens one request may ask for at most; 0: only frontend.max_context_len bounds them." }
+"frontend.default_max_tokens" = { type = "int", default = 16, binding = "startup", doc = "Output tokens at most of a request that gives neither max_completion_tokens nor max_tokens." }
+"frontend.max_context_len" = { type = "int", default = 0, binding = "startup", doc = "Prompt and output tokens of one request at most (the workers' batch.max_context_len, from deployment configuration): a request asking for more is refused here. 0: the scheduler alone checks." }
 "frontend.max_requests" = { type = "int", default = 1024, binding = "startup" }
 "frontend.io_timeout_s" = { type = "float", default = 2.0, binding = "startup" }
 "frontend.response_timeout_s" = { type = "float", default = 120.0, binding = "startup", doc = "Maximum silence between scheduler responses; request cleanup still sends cancellation." }
