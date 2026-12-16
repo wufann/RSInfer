@@ -69,9 +69,24 @@ def buckets(mode: str, values: Sequence[int], rows: int, budget: int, fixed_exte
     return chosen
 
 
-def replay_profiled(graph: Any, size: int, count: int) -> None:
+def replay_profiled(graph: Any, size: int, count: int, times: list[Any]) -> None:
     """``graph.replay()`` of a decode bucket; with ``RSI_PROFILE_REPLAY=<bucket>:<n>`` (a diagnosis), the n-th
     replay of that bucket under the torch profiler, its device kernels summed by name to stderr."""
+    every = int(os.environ.get("RSI_TIME_REPLAY", "0"))
+    if every:  # the replay's device time (CUDA events), and the time between replays, every n-th printed
+        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        start.record()
+        graph.replay()
+        end.record()
+        times.append((start, end, time.perf_counter()))
+        if len(times) > every:
+            end.synchronize()
+            device = sum(a.elapsed_time(b) for a, b, _ in times[1:]) / (len(times) - 1)
+            gap = (times[-1][2] - times[0][2]) * 1e3 / (len(times) - 1)
+            print(f"core.plan replay timing: bucket {size}, device {device:.3f} ms a replay, one every {gap:.3f} ms",
+                  file=sys.stderr, flush=True)
+            times.clear()
+        return
     want = os.environ.get("RSI_PROFILE_REPLAY", "")
     if not want or want != f"{size}:{count}":
         graph.replay()
@@ -170,6 +185,8 @@ class GraphPlan:
         self.output: torch.Tensor | None = None
         self.graph: Any = None
         self.replays = 0
+        self.replay_times: list[Any] = []
+        """``RSI_TIME_REPLAY``'s events (a diagnosis)."""
 
     def run(self, batch: PersistentBatch, plan: BatchPlan, input_ids: Tensor, positions: Tensor,
             last_index: Tensor) -> Tensor:
@@ -187,7 +204,7 @@ class GraphPlan:
         for fetcher in self.fetchers:
             fetcher.fetch(self.inputs, self.positions)
         self.replays += 1
-        replay_profiled(self.graph, self.size, self.replays)
+        replay_profiled(self.graph, self.size, self.replays, self.replay_times)
         assert self.output is not None
         return self.output[:n]
 
