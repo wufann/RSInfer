@@ -4,6 +4,7 @@ rows padded to the bucket with the padding row, the whole forward replayed."""
 
 from __future__ import annotations
 
+import itertools
 import os
 import sys
 import time
@@ -173,17 +174,25 @@ class Dependencies:
             return False  # a provider freed its buffers before its service was revoked
 
 
+def varied_backends(backends: Sequence[Backend]) -> list[Any]:
+    """The backends whose decode forward comes in variants a step's host side picks (as SGLang captures
+    a graph per variant of the DS V4 indexer's decode): ``graph_variants(size)`` the keys to record at
+    a bucket, ``graph_variant()`` the key of the step ``prepare`` was last given, and
+    ``record_graph_variant(key)`` the key ``prepare`` gives the steps recorded next (None: its own)."""
+    return [b for b in map(_unwrap, backends) if callable(getattr(b, "graph_variants", None))]
+
+
 class GraphPlan:
-    """``Plan`` for one decode bucket."""
+    """``Plan`` for one decode bucket: a graph per variant (``varied_backends``)."""
 
     def __init__(self, size: int, device: torch.device, backends: Sequence[Backend]) -> None:
         self.size, self.backends = size, list(backends)
         self.fetchers = fetch_backends(self.backends)
+        self.varied = varied_backends(self.backends)
         self.inputs = torch.zeros(size, dtype=torch.int64, device=device)
         self.positions = torch.zeros_like(self.inputs)
         self.last_index = torch.arange(size, device=device)
-        self.output: torch.Tensor | None = None
-        self.graph: Any = None
+        self.graphs: dict[tuple[Any, ...], tuple[Any, torch.Tensor]] = {}
         self.replays = 0
         self.replay_times: list[Any] = []
         """``RSI_TIME_REPLAY``'s events (a diagnosis)."""
@@ -203,15 +212,15 @@ class GraphPlan:
             self.positions[n:].zero_()
         for fetcher in self.fetchers:
             fetcher.fetch(self.inputs, self.positions)
+        graph, output = self.graphs[tuple(b.graph_variant() for b in self.varied)]
         self.replays += 1
-        replay_profiled(self.graph, self.size, self.replays, self.replay_times)
-        assert self.output is not None
-        return self.output[:n]
+        replay_profiled(graph, self.size, self.replays, self.replay_times)
+        return output[:n]
 
     def close(self) -> None:
-        if self.graph is not None:
-            self.graph.close()
-        self.graph, self.output = None, None
+        for graph, _ in self.graphs.values():
+            graph.close()
+        self.graphs = {}
 
     def padded(self, batch: PersistentBatch, model: Any, stores: Sequence[Any]) -> torch.Tensor:
         """An eager forward of the bucket with the padding row in its first lane, from a cleared
@@ -227,21 +236,31 @@ class GraphPlan:
             return model.forward(self.inputs, self.positions, self.last_index)
 
     def capture(self, batch: PersistentBatch, model: Any, stores: Sequence[Any], recorder: Any) -> None:
-        """Record the bucket's forward, after an eager one as the warm-up. A graph of one lane has
-        no padded lane beside the padding row, so what it replays is defined: it must be the
-        logits the same kernels gave eagerly."""
+        """Record the bucket's forward of each variant, after an eager one as the warm-up. A graph of
+        one lane has no padded lane beside the padding row, so what it replays is defined: it must be
+        the logits the same kernels gave eagerly."""
+        for key in itertools.product(*(b.graph_variants(self.size) for b in self.varied)):
+            for b, v in zip(self.varied, key, strict=True):
+                b.record_graph_variant(v)
+            try:
+                self._capture(key, batch, model, stores, recorder)
+            finally:
+                for b in self.varied:
+                    b.record_graph_variant(None)
+
+    def _capture(self, key: tuple[Any, ...], batch: PersistentBatch, model: Any, stores: Sequence[Any],
+                 recorder: Any) -> None:
         with recorder.warmup():
             expected = self.padded(batch, model, stores).clone()
             for store in stores:
                 store.clear(store.scratch())
         with torch.inference_mode(), recorder.capture() as graph:
-            self.output = model.forward(self.inputs, self.positions, self.last_index)
-        self.graph = graph
+            output = model.forward(self.inputs, self.positions, self.last_index)
+        self.graphs[key] = graph, output
         with recorder.warmup():
             graph.replay()
-        assert self.output is not None
         if self.size == 1:
-            torch.testing.assert_close(self.output, expected, rtol=1e-3, atol=1e-3, msg=lambda m: (
+            torch.testing.assert_close(output, expected, rtol=1e-3, atol=1e-3, msg=lambda m: (
                 f"a decode graph replays other logits than the eager forward it recorded: {m}"))
 
 
