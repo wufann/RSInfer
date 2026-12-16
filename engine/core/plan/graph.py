@@ -4,6 +4,9 @@ rows padded to the bucket with the padding row, the whole forward replayed."""
 
 from __future__ import annotations
 
+import os
+import sys
+import time
 from collections.abc import Callable, Sequence
 from typing import Any, cast
 
@@ -64,6 +67,33 @@ def buckets(mode: str, values: Sequence[int], rows: int, budget: int, fixed_exte
     if mode == "required" and chosen[-1] != rows:
         raise ValueError("required graphs must cover batch.max_rows; list its exact capacity in plan.graph_buckets")
     return chosen
+
+
+def replay_profiled(graph: Any, size: int, count: int) -> None:
+    """``graph.replay()`` of a decode bucket; with ``RSI_PROFILE_REPLAY=<bucket>:<n>`` (a diagnosis), the n-th
+    replay of that bucket under the torch profiler, its device kernels summed by name to stderr."""
+    want = os.environ.get("RSI_PROFILE_REPLAY", "")
+    if not want or want != f"{size}:{count}":
+        graph.replay()
+        return
+    from torch.profiler import ProfilerActivity, profile
+
+    torch.cuda.synchronize()
+    start = time.perf_counter()
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        graph.replay()
+        torch.cuda.synchronize()
+    wall = time.perf_counter() - start
+    total: dict[str, list[float]] = {}
+    events = [e for e in (prof.events() or []) if e.device_type.name == "CUDA"]
+    for e in events:
+        t = total.setdefault(e.name[:100], [0.0, 0])
+        t[0] += e.device_time_total
+        t[1] += 1
+    lines = [f"core.plan replay profile: bucket {size}, {wall * 1e3:.2f} ms wall, {len(events)} kernels, "
+             f"{sum(t[0] for t in total.values()) / 1e3:.2f} ms on the device"]
+    lines += [f"  {us / 1e3:8.3f} ms {n:5d}x {name}" for name, (us, n) in sorted(total.items(), key=lambda kv: -kv[1][0])[:45]]
+    print("\n".join(lines), file=sys.stderr, flush=True)
 
 
 def padding_row() -> BatchPlan:
@@ -139,6 +169,7 @@ class GraphPlan:
         self.last_index = torch.arange(size, device=device)
         self.output: torch.Tensor | None = None
         self.graph: Any = None
+        self.replays = 0
 
     def run(self, batch: PersistentBatch, plan: BatchPlan, input_ids: Tensor, positions: Tensor,
             last_index: Tensor) -> Tensor:
@@ -155,7 +186,8 @@ class GraphPlan:
             self.positions[n:].zero_()
         for fetcher in self.fetchers:
             fetcher.fetch(self.inputs, self.positions)
-        self.graph.replay()
+        self.replays += 1
+        replay_profiled(self.graph, self.size, self.replays)
         assert self.output is not None
         return self.output[:n]
 
