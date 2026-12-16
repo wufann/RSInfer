@@ -210,6 +210,7 @@ class VerifyGraphPlan:
 
     def __init__(self, size: int, steps: int, device: torch.device, backends: Sequence[Backend]) -> None:
         self.size, self.steps, self.backends = size, steps, list(backends)
+        self.fetchers = fetch_backends(self.backends)
         self.inputs = torch.zeros(size * steps, dtype=torch.int64, device=device)
         self.positions = torch.zeros_like(self.inputs)
         self.every = torch.arange(size * steps, device=device)
@@ -237,6 +238,8 @@ class VerifyGraphPlan:
             self.inputs[tokens:self._dirty_tokens].zero_()
             self.positions[tokens:self._dirty_tokens].zero_()
         self._dirty_tokens = tokens
+        for fetcher in self.fetchers:  # as GraphPlan.run: the bucket's fixed rows, before the replay
+            fetcher.fetch(self.inputs, self.positions)
         self.graph.replay()
         assert self.output is not None
         logits, hidden = self.output
@@ -263,6 +266,8 @@ class VerifyGraphPlan:
             self.inputs[tokens:self._dirty_tokens].zero_()
             self.positions[tokens:self._dirty_tokens].zero_()
         self._dirty_tokens = tokens
+        for fetcher in self.fetchers:  # as GraphPlan.run: the bucket's fixed rows, before the replay
+            fetcher.fetch(self.inputs, self.positions)
         self.graph.replay()
         assert self.output is not None
         logits, hidden = self.output
@@ -276,6 +281,8 @@ class VerifyGraphPlan:
             self.inputs[:self._dirty_tokens].zero_()
             self.positions[:self._dirty_tokens].zero_()
             self._dirty_tokens = 0
+        for fetcher in self.fetchers:
+            fetcher.fetch(self.inputs, self.positions)
         self.graph.replay()
 
     def close(self) -> None:
@@ -296,6 +303,8 @@ class VerifyGraphPlan:
             store.clear(store.scratch())
         for backend in self.backends:
             backend.prepare(batch, verify_padding_row(self.steps), PlanKey("decode", self.size))
+        for fetcher in self.fetchers:
+            fetcher.fetch(self.inputs, self.positions)
         # Not inference mode: FlashInfer's prefill wrapper allocates buffers at its first forward that
         # each later plan, outside inference mode, writes into.
         greedy_model = self._greedy_model(model)
@@ -344,6 +353,7 @@ def eager_verify_padding_step(batch: PersistentBatch, model: Any, backends: Sequ
         backend.prepare(batch, verify_padding_row(steps), PlanKey("decode", 0))
     tokens = torch.zeros(steps, dtype=torch.int64, device=device)
     pos = torch.arange(steps, device=device)
+    fetch(backends, tokens, pos)
     with torch.no_grad():  # as VerifyGraphPlan.padded: the operators made here are planned later
         model.forward_hidden(tokens, pos, pos)
         greedy_model = VerifyGraphPlan._greedy_model(model)
