@@ -92,12 +92,17 @@ def replay_profiled(graph: Any, size: int, count: int, times: list[Any]) -> None
     if not want or want != f"{size}:{count}":
         graph.replay()
         return
+    profiled(graph.replay, f"core.plan replay profile: bucket {size}")
+
+
+def profiled(run: Callable[[], Any], label: str) -> Any:
+    """``run()`` under the torch profiler (a diagnosis): its device kernels summed by name to stderr."""
     from torch.profiler import ProfilerActivity, profile
 
     torch.cuda.synchronize()
     start = time.perf_counter()
     with profile(activities=[ProfilerActivity.CUDA]) as prof:
-        graph.replay()
+        out = run()
         torch.cuda.synchronize()
     wall = time.perf_counter() - start
     total: dict[str, list[float]] = {}
@@ -106,10 +111,11 @@ def replay_profiled(graph: Any, size: int, count: int, times: list[Any]) -> None
         t = total.setdefault(e.name[:100], [0.0, 0])
         t[0] += e.device_time_total
         t[1] += 1
-    lines = [f"core.plan replay profile: bucket {size}, {wall * 1e3:.2f} ms wall, {len(events)} kernels, "
+    lines = [f"{label}, {wall * 1e3:.2f} ms wall, {len(events)} kernels, "
              f"{sum(t[0] for t in total.values()) / 1e3:.2f} ms on the device"]
-    lines += [f"  {us / 1e3:8.3f} ms {n:5d}x {name}" for name, (us, n) in sorted(total.items(), key=lambda kv: -kv[1][0])[:45]]
+    lines += [f"  {us / 1e3:8.3f} ms {n:5d}x {name}" for name, (us, n) in sorted(total.items(), key=lambda kv: -kv[1][0])[:60]]
     print("\n".join(lines), file=sys.stderr, flush=True)
+    return out
 
 
 def padding_row() -> BatchPlan:

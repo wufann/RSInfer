@@ -24,6 +24,7 @@ from __future__ import annotations
 import inspect
 import json
 import sys
+import os
 import time
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, cast
@@ -63,6 +64,7 @@ from core.plan.graph import (
     eager_padding_step,
     eager_verify_padding_step,
     fetch_backends,
+    profiled,
 )
 from unit.runtime.proxy import ServiceProxy, provision_of
 
@@ -92,6 +94,7 @@ class EagerPlan:
     def __init__(self, model: Any, backends: Sequence[Backend]) -> None:
         self.model, self.backends = model, list(backends)
         self.fetchers = fetch_backends(self.backends)
+        self.profiled = 0
 
     def run(self, batch: PersistentBatch, plan: BatchPlan, input_ids: Tensor, positions: Tensor,
             last_index: Tensor) -> Tensor:
@@ -100,6 +103,12 @@ class EagerPlan:
             backend.prepare(batch, plan, key)
         for fetcher in self.fetchers:
             fetcher.fetch(input_ids, positions)
+        want = os.environ.get("RSI_PROFILE_EAGER", "")  # <rows>:<n>, a diagnosis: the n-th eager decode of that many rows
+        if want and key.phase == "decode" and want.split(":")[0] == str(len(plan.rows)):
+            self.profiled += 1
+            if str(self.profiled) == want.split(":")[1]:
+                return profiled(lambda: self.model.forward(input_ids, positions, last_index),
+                                f"core.plan eager profile: {len(plan.rows)} rows")
         return self.model.forward(input_ids, positions, last_index)
 
 
